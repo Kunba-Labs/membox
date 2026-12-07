@@ -25,6 +25,7 @@ const FOLDER_ICONS = {
   "f-seed-travel": I.Globe,
   "f-seed-build": I.Tools,
   "f-seed-notes": I.Sticky,
+  "f-seed-archive": I.Inbox,
 };
 // An emoji the agent chose still says something; map the ones it reaches for.
 const EMOJI_ICONS = {

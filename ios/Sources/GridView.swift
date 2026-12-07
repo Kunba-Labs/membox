@@ -71,6 +71,10 @@ struct TileMenu: View {
                 Label("Delete forever", systemImage: "xmark.bin")
             }
         } else {
+            let done = item.folderIds.contains(Store.archive)
+            Button { store.archive(item.id, !done) } label: {
+                Label(done ? "Take out of Archive" : "Archive", systemImage: done ? "tray.and.arrow.up" : "archivebox")
+            }
             Button(role: .destructive) { store.dispatch("trash", ["ids": [item.id], "trashed": true]) } label: {
                 Label("Move to Trash", systemImage: "trash")
             }

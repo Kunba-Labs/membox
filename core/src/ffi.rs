@@ -67,6 +67,8 @@ impl MemboxCore {
             None => Arc::new(NoBrowser),
         };
         let lib = Library::open(std::path::Path::new(&data_dir), b)?;
+        // No agent CLI exists on iOS: what this device fetches is handed on.
+        lib.agent_host.store(false, std::sync::atomic::Ordering::Relaxed);
         crate::seed::seed(&lib)?;
         Ok(Arc::new(Self { lib }))
     }
@@ -92,4 +94,12 @@ impl MemboxCore {
     pub fn blob_path(&self, rel: String) -> String {
         self.lib.blob_path(&rel).display().to_string()
     }
+}
+
+/// The cookie-banner script (`browser::consent_script`), for a host to
+/// register at document start in every frame — the iPad's WKWebView does what
+/// the desktop's does, so a shot taken there has no banner either.
+#[uniffi::export]
+pub fn consent_script() -> String {
+    crate::browser::consent_script().to_string()
 }

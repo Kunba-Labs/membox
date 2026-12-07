@@ -23,8 +23,16 @@ action names as the desktop.
 `../bin/ios-release --upload` puts a build on TestFlight (iPhone and iPad);
 `./deploy-device.sh` is the quick lane to a paired device.
 
-The phone (and the iPad) is a viewer: it opens the core with no browser, so a link captured
-there waits for the Mac to fetch, screenshot and file it.
+- `Sources/PageBrowser.swift`: the iPad's own browser. It loads, reads and
+  screenshots a saved link; the Mac files it later without loading it again.
+- `Sources/VisionDeck.swift`: Apple Vision Pro, the same target. A deck of
+  saves, the page in a window, and an immersive arc.
+
+`../bin/ios-ota` (add `vision` for Apple Vision Pro) puts a development build
+on an install page on this Mac's Tailscale name.
+
+The phone and Apple Vision Pro are viewers: they open the core with no browser, so a link
+captured there waits for the Mac or the iPad to fetch it.
 
 Signing uses `DEVELOPMENT_TEAM` in `project.yml` — set it to your own Apple
 team id before `bootstrap.sh`.

@@ -55,6 +55,10 @@ pub struct Library {
     pub sync_status: Mutex<sync::SyncStatus>,
     /// Set by `changed()`, cleared by the worker after it exports.
     dirty: std::sync::atomic::AtomicBool,
+    /// Can an agent CLI exist on this device at all? True on a Mac, where
+    /// "no agent" is a setting and the filing rules are the answer; false on
+    /// iOS (ffi.rs), where what is fetched is handed to a device that can.
+    pub agent_host: std::sync::atomic::AtomicBool,
 }
 
 /// Kinds that are a *thing* rather than a page: enrich resolves a cover and a
@@ -83,6 +87,7 @@ impl Library {
             notify: Mutex::new(None),
             sync_status: Mutex::new(sync::SyncStatus::default()),
             dirty: std::sync::atomic::AtomicBool::new(false),
+            agent_host: std::sync::atomic::AtomicBool::new(true),
         });
         if lib.browser.available() {
             match mcp::McpServer::spawn(lib.clone()) {
@@ -93,11 +98,16 @@ impl Library {
             }
         }
         // Anything left mid-flight by a previous run goes back on the queue.
+        // Before the block below, not inside it: `agent_here` takes the db
+        // lock, and the `if let` holds one for as long as it runs.
+        let agent = enrich::agent_here(&lib);
         if let Ok(items) = lib.db.lock().all_items() {
             for i in items.iter().filter(|i| !i.trashed && matches!(i.status.as_str(), "fetching" | "enriching" | "pending")) {
                 lib.queue.lock().push_back(i.id.clone());
             }
-            for i in items.iter().filter(|i| !i.trashed && i.status == "queued") {
+            // A flagged row is another device's hand-off in progress; without
+            // the agent here, running it would only "finish" it unfiled.
+            for i in items.iter().filter(|i| !i.trashed && i.status == "queued" && (agent || !i.meta["needsAgent"].as_bool().unwrap_or(false))) {
                 lib.agent_queue.lock().push_back(i.id.clone());
             }
         }
@@ -108,6 +118,7 @@ impl Library {
         if let Err(e) = lib.sync_import() {
             lib.sync_status.lock().error = Some(e);
         }
+        lib.adopt_handoffs();
         // ...and publish ours. Export only ever ran on a change, so a device
         // that was switched on and touched nothing never appeared to the
         // others — which is exactly what "sync isn't working" looks like.
@@ -160,6 +171,7 @@ impl Library {
                                 }
                             }
                             if idle_ticks % 200 == 0 {
+                                worker.requeue_waiting();
                                 if let Err(e) = worker.sync_import() {
                                     worker.sync_status.lock().error = Some(e);
                                 }
@@ -230,32 +242,40 @@ impl Library {
     /// afterwards, tombstone included, so deleting it is allowed to stick.
     pub const NOTES_FOLDER: &str = "f-seed-notes";
 
+    /// "Done": out of every view but its own, still in search. A folder, not
+    /// a column — it syncs, shows and undoes like any other filing.
+    pub const ARCHIVE_FOLDER: &str = "f-seed-archive";
+
     fn ensure_notes_folder(&self) {
-        let known = self.db.lock().folder_exists(Self::NOTES_FOLDER).unwrap_or(true);
-        // An unseeded library gets Notes from the seed tree; this is only the
-        // migration for one that predates it.
-        if known {
-            self.file_loose_notes();
+        self.ensure_seed_folder(Self::NOTES_FOLDER, "Notes", "📝", 60);
+        self.ensure_seed_folder(Self::ARCHIVE_FOLDER, "Archive", "📦", 70);
+        self.file_loose_notes();
+    }
+
+    /// The migration for a library that predates a seed folder: added once,
+    /// and a tombstone counts as known, so deleting it sticks.
+    fn ensure_seed_folder(&self, id: &str, name: &str, emoji: &str, position: i64) {
+        if self.db.lock().folder_exists(id).unwrap_or(true) {
             return;
         }
+        // An unseeded library gets it from the seed tree.
         if self.db.lock().all_folders().map(|f| f.is_empty()).unwrap_or(true) {
             return;
         }
         let f = model::Folder {
-            id: Self::NOTES_FOLDER.into(),
-            name: "Notes".into(),
-            emoji: Some("📝".into()),
+            id: id.into(),
+            name: name.into(),
+            emoji: Some(emoji.into()),
             parent_id: None,
             proposed: false,
-            position: 60,
+            position,
             updated_at: now(),
             deleted_at: None,
         };
         if self.db.lock().insert_folder(&f).is_ok() {
-            log::info!("added the Notes folder");
+            log::info!("added the {name} folder");
             self.changed();
         }
-        self.file_loose_notes();
     }
 
     /// Stickies written before the folder existed (or restored from another
@@ -298,6 +318,69 @@ impl Library {
 
     /// Put an item on the fetch queue — a capture, a retry, or work another
     /// device left for whoever has a browser.
+    /// Rows another device fetched and flagged for an agent (`needsAgent`),
+    /// which reached this one while it had no agent to give them: the merge
+    /// only looks at a row when a newer copy arrives, so without this they
+    /// would wait for ever once the agent is installed or switched on.
+    pub(crate) fn adopt_handoffs(&self) {
+        let items = self.db.lock().all_items().unwrap_or_default();
+        for it in items {
+            self.adopt_handoff(it);
+        }
+    }
+
+    /// One row, if it is a finished fetch still asking for an agent and this
+    /// device is the kind that files. With the agent here it goes straight to
+    /// the agent queue: the text is on the row and the thumb came with it, so
+    /// the page is not loaded again. With the agent switched off, this device
+    /// does what it does for its own saves and files by rule.
+    /// A flagged row that is already "queued" is another device's work.
+    /// ponytail: two Macs, one with the agent off, and the rule may answer
+    /// before the agent does. One library, one filing Mac, until that bites.
+    pub(crate) fn adopt_handoff(&self, mut it: model::Item) {
+        let asks = !it.trashed && it.meta["needsAgent"].as_bool().unwrap_or(false) && matches!(it.status.as_str(), "ready" | "failed");
+        if !asks || !self.agent_host.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if enrich::agent_here(self) {
+            it.status = "queued".into();
+            if self.db.lock().save_item(&it).is_ok() {
+                log::info!("filing {} for the device that fetched it", it.id);
+                self.queue_agent(&it.id);
+            }
+        } else {
+            if let Some(o) = it.meta.as_object_mut() {
+                o.remove("needsAgent");
+            }
+            enrich::file_by_rule(self, &mut it);
+            let _ = self.db.lock().save_item(&it);
+        }
+        self.changed();
+    }
+
+    /// Fetch work this queue never saw, for a device with a browser. Two
+    /// kinds: a "pending" row written by another process (the share extension
+    /// opens this database itself), and a "fetching" row nobody is fetching
+    /// any more — its device stopped mid-page, and the merge only takes over
+    /// "pending". Ten minutes is far past any fetch that is still alive.
+    /// Runs on every sync: app foreground on iOS, about once a minute idle.
+    pub(crate) fn requeue_waiting(&self) {
+        if !self.browser.available() {
+            return;
+        }
+        let stale = (chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let items = self.db.lock().all_items().unwrap_or_default();
+        // `active` before `queue`, the order `snapshot()` takes them in.
+        let active = self.active.lock();
+        let mut q = self.queue.lock();
+        for i in items.iter().filter(|i| !i.trashed && (i.status == "pending" || (i.status == "fetching" && i.updated_at < stale))) {
+            if !q.contains(&i.id) && !active.contains(&i.id) {
+                log::info!("requeue {} ({})", i.id, i.status);
+                q.push_back(i.id.clone());
+            }
+        }
+    }
+
     pub(crate) fn queue_fetch(&self, id: &str) {
         self.queue.lock().push_back(id.to_string());
     }
@@ -609,6 +692,30 @@ impl Library {
     pub fn dispatch(&self, action: &str, a: Value) -> Result<Value, String> {
         let s = |k: &str| a[k].as_str().map(str::to_string);
         let ids = || -> Vec<String> { a["ids"].as_array().map(|v| v.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default() };
+        // What the person does to an item is stamped on it, per field
+        // (`meta.edited.<field>`). A row's `updated_at` also moves for a fetch
+        // or an agent run, so it cannot say whose title, tags, folders,
+        // rating or trash is the newer one when two devices worked on the
+        // same item; these can (sync.rs). Agents never come through here —
+        // they write over MCP.
+        // Only the fields the merge knows how to carry are stamped; a stamp
+        // on anything else would promise a merge that does not happen.
+        let fields: Vec<String> = match action {
+            "update" => a["patch"].as_object().map(|p| p.keys().filter(|k| sync::PERSON_FIELDS.contains(&k.as_str())).cloned().collect()).unwrap_or_default(),
+            "setRating" => vec!["rating".into()],
+            "addTag" | "removeTag" => vec!["tags".into()],
+            "addToFolder" | "removeFromFolder" => vec!["folderIds".into()],
+            "trash" => vec!["trashed".into()],
+            "annotate" => vec!["notes".into()],
+            _ => Vec::new(),
+        };
+        let edited: Vec<String> = if fields.is_empty() {
+            Vec::new()
+        } else if a["ids"].is_array() {
+            ids()
+        } else {
+            s("id").into_iter().collect()
+        };
         let out = match action {
             "snapshot" => return serde_json::to_value(self.snapshot()?).map_err(|e| e.to_string()),
             "capture" => json!(self.capture(serde_json::from_value(a.clone()).map_err(|e| e.to_string())?)?),
@@ -863,6 +970,9 @@ impl Library {
                 if let Some(v) = s("theme") { st.theme = v; }
                 if !a["syncDir"].is_null() { st.sync_dir = a["syncDir"].as_str().filter(|d| !d.is_empty()).map(String::from); }
                 self.db.lock().save_settings(&st).map_err(|e| e.to_string())?;
+                // An agent switched on now owes the rows that arrived while
+                // there was none.
+                self.adopt_handoffs();
                 serde_json::to_value(st).unwrap()
             }
             // Import then export, on demand (app focus, a "Sync now" button).
@@ -874,6 +984,7 @@ impl Library {
                 "scratch": self.data_dir.join("scratch").display().to_string(),
             }),
             "sync" => {
+                self.requeue_waiting();
                 let imported = self.sync_import()?;
                 self.sync_export()?;
                 serde_json::to_value(self.sync_status.lock().clone()).unwrap()
@@ -899,6 +1010,16 @@ impl Library {
             _ => return Err(format!("unknown action {action}")),
         };
         self.changed();
+        for id in edited {
+            let found = self.db.lock().get_item(&id).ok().flatten();
+            if let Some(mut it) = found {
+                let at = now();
+                for f in &fields {
+                    it.meta["edited"][f.as_str()] = json!(at);
+                }
+                let _ = self.db.lock().save_item(&it);
+            }
+        }
         Ok(out)
     }
 
@@ -966,6 +1087,7 @@ pub mod seed {
             ("🌍", "Travel", &[][..]),
             ("🛠", "Build", &["Code", "Design"][..]),
             ("📝", "Notes", &[][..]),
+            ("📦", "Archive", &[][..]),
         ] {
             let pid = format!("f-seed-{}", slug(name));
             let mut insert = |id: String, name: &str, parent: Option<&str>, emoji: Option<&str>| -> Result<(), String> {

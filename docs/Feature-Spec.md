@@ -210,11 +210,15 @@ Eagle's three-pane layout, in membox's own glass skin. React 19 + Vite + CSS Mod
 
 **7.2 Share extension.** The primary capture path. Share anything from Safari/YouTube/Instagram → it lands in membox.
 
-**7.3 Enrichment on iOS.** No agent CLI exists on a phone, so an iOS-captured item is stored with its metadata and marked `pending_desktop`. When the Mac is on the same network the desktop picks it up and enriches it. If a local on-device model lane is enabled, the phone can do a cheap title/tag pass itself.
+**7.3 Enrichment on iOS.** No agent CLI exists on a phone, so an iOS-captured item is stored with its metadata and marked `pending_desktop`. When the Mac is on the same network the desktop picks it up and enriches it. The iPad is the exception (decided 2026-12-07): it has its own browser, so it loads the page, takes the screenshot and reads the text itself, and flags the item for a device with an agent, which files it from the synced text and picture without loading the page again. The phone and Apple Vision Pro stay viewers. If a local on-device model lane is enabled, the phone can do a cheap title/tag pass itself.
 
 **7.4 Sync.** Through the person's own iCloud Drive — no membox server, no account. Never the SQLite file: each device writes its own `devices/<id>.json` snapshot (tombstones included) into the shared iCloud folder and merges everyone else's, last-writer-wins per row. No file is written by two devices, so there is nothing for iCloud to conflict on. Thumbnails travel content-addressed; page shots and scratch stay local. Off until switched on in Settings.
 
 **7.5 Screens.** Grid, folder tree, item detail, search, share-target confirm. Same tokens as 6.9.
+
+**7.6 Archive.** "Done": a seed folder, Archive. An archived item leaves every view but Archive; search still finds it. Decided 2026-12-07.
+
+**7.7 Apple Vision Pro.** A deck through the library, not the library again: one save in front with two each side, Previous / Archive / Open / Next, opening on All with a Shuffle. Open shows the live page in a window beside the deck; Immersive stands the deck on an arc around you. A viewer, like the phone. Installed from a Tailscale page (`bin/ios-ota vision`). Decided 2026-12-07.
 
 ---
 

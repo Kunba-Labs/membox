@@ -17,7 +17,8 @@ core/            Rust crate shared by desktop + iOS: SQLite+FTS5 store (db.rs), 
 desktop/         Tauri v2 + React 19 + Vite + CSS Modules. src/store.js talks to the core
                  via invoke("dispatch") and keeps a localStorage fallback for plain-browser dev.
                  src-tauri/src/browser.rs = hidden WebviewWindow driven through its WKWebView (objc2).
-ios/             SwiftUI over the core (UniFFI xcframework), share extension, WKWebView HostBrowser.
+ios/             SwiftUI over the core (UniFFI xcframework), share extension, the iPad's PageBrowser,
+                 and Apple Vision Pro (same target, Sources/VisionDeck.swift).
 brand/           icon-master.png → bin/icons regenerates every derived set (mac/ios/tauri/tauri-dev).
 ```
 
@@ -32,6 +33,7 @@ cd desktop && node --test src/capture.test.js
 ios/bootstrap.sh && ios/build.sh     # xcframework + xcodegen; simulator "iPhone 17 Pro"
 ios/deploy-device.sh [--xcframework] # signed build → paired iPhone over the air (team KF53B4S5HD)
 bin/ios-release --upload [--xcframework] # archive → TestFlight (iPhone + iPad), ASC API key
+bin/ios-ota [vision] [--xcframework]  # dev-signed install page on this Mac's Tailscale name, port 8444
 bin/backup [--dev]                    # snapshot library → membox-backups/<id>/<stamp>/, keep 10
 bin/restore [--dev] [dir]            # put one back (app must be quit; old library kept aside)
 bin/icons · bin/mock-thumbs
@@ -98,6 +100,28 @@ Data: `~/Library/Application Support/com.membox.desktop[.dev]/` — `membox.db`,
   which is why there are no glass or radius tokens left in
   `desktop/src/tokens.css`; `ios/Sources/Theme.swift` mirrors it.
 
+- **Archive is a folder** (`f-seed-archive`, seeded like Notes), and it means
+  done: an item in it leaves every view but Archive itself, and a search still
+  finds it. No column, no new action: `addToFolder` / `removeFromFolder`, so it
+  syncs and undoes like any filing. The agent never sees it as a place to file.
+  E on the Mac, the tile menu on iPhone and iPad, the Archive button on Vision Pro.
+- **Who fetches** (2026-12-07): the Mac and the iPad have a browser; the phone
+  and Apple Vision Pro are viewers. The iPad reads the page, cannot file it,
+  and sets `meta.needsAgent`. A device whose agent is installed takes that row
+  straight to the agent queue from the synced text and thumb: the page is
+  loaded once. Only iOS sets the flag (`Library.agent_host` is false there); a
+  Mac with its agent off files by rule as before, for its own saves and for a
+  flagged row. An unfiled copy that arrives after this device filed the same
+  item never replaces it and never earns a second agent run (sync.rs
+  `merge_item`): ours stays, and each field the person set there later
+  (`meta.edited.<field>`, stamped by `dispatch`) is taken from theirs. Only
+  "pending" is fetch work for another device; a "fetching" row older than ten
+  minutes is requeued as abandoned.
+- **Apple Vision Pro is a deck, not a library**: one save in front, Previous /
+  Archive / Open / Next, opening on All with a Shuffle. The page opens in a
+  window beside it; Immersive puts the deck on an arc. One `Deck` object feeds
+  all three scenes.
+
 - **A sticky is an item** (`kind: "note"`), not a second kind of record: it gets
   search, tags, folders, trash and sync for free. The rich text lives in
   `body_html`, its plain text in `body_text` so FTS reads it, and the items it
@@ -120,7 +144,12 @@ Data: `~/Library/Application Support/com.membox.desktop[.dev]/` — `membox.db`,
 - **The iPad is the Mac's layout, the phone's engine**: `DeskView` (sidebar ·
   masonry · inspector, tokens.css widths) at regular width on an iPad, the
   phone's `LibraryView` stack everywhere else, including a narrow Split View.
-  A viewer like the phone; the page pan plays on trackpad hover or selection.
+  It fetches pages itself (see Who fetches); the page pan plays on trackpad hover or selection.
+- **The iPad's browser is built late**: `PageBrowser` makes its WKWebView on
+  the first page, from the core's worker thread hopping to main, never in an
+  initialiser (see the next entry for why). It counts polls, not seconds, and
+  waits for the app to be active: a suspended app stops the polls, and a load
+  that fails turns a guessed link back into text.
 - **The phone is a viewer** (§7.3): `MemboxCore.open(browser: nil)`. It had an
   offscreen WKWebView; building it in `Store.init` trapped —
   `EXC_BREAKPOINT __DISPATCH_WAIT_FOR_QUEUE__` — because a `@MainActor`

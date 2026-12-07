@@ -383,8 +383,14 @@ export const smartFolders = [
   { id: "sf-pending", name: "Needs review" },
 ];
 
+// "Done" (core `Library::ARCHIVE_FOLDER`): out of every view but its own.
+// A search still finds it — archived is not gone.
+export const ARCHIVE = "f-seed-archive";
+const archived = (i) => i.folderIds.includes(ARCHIVE);
+
 export function itemsIn(state, viewId, query = "", sort = "added") {
-  const live = state.items.filter((i) => !i.trashed);
+  const hide = viewId !== ARCHIVE && !query.trim();
+  const live = state.items.filter((i) => !i.trashed && !(hide && archived(i)));
   let out;
   switch (viewId) {
     case "all": case "tags": out = live; break;
@@ -435,8 +441,9 @@ export function itemsIn(state, viewId, query = "", sort = "added") {
 }
 
 export function counts(state) {
-  const live = state.items.filter((i) => !i.trashed);
-  const perFolder = {};
+  const kept = state.items.filter((i) => !i.trashed);
+  const live = kept.filter((i) => !archived(i));
+  const perFolder = { [ARCHIVE]: kept.length - live.length };
   live.forEach((i) => i.folderIds.forEach((f) => (perFolder[f] = (perFolder[f] || 0) + 1)));
   const groupTotal = (g) => g.children.reduce((n, c) => n + (perFolder[c.id] || 0), perFolder[g.id] || 0);
   return {
@@ -444,7 +451,7 @@ export function counts(state) {
     uncategorized: live.filter((i) => i.folderIds.length === 0).length,
     untagged: live.filter((i) => i.tags.length === 0).length,
     tags: new Set(live.flatMap((i) => i.tags)).size,
-    trash: state.items.length - live.length,
+    trash: state.items.length - kept.length,
     smart: Object.fromEntries(Object.entries(SMART).map(([k, f]) => [k, live.filter(f).length])),
     folder: (id) => {
       const g = state.folders.find((f) => f.id === id);

@@ -3,12 +3,14 @@
 # Same recipe as inbox2's core/build-ios-xcframework.sh.
 #
 # Prereq: rustup toolchain with the iOS targets:
-#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+#   rustup target add aarch64-apple-ios aarch64-apple-ios-sim \
+#     aarch64-apple-visionos aarch64-apple-visionos-sim
 set -euo pipefail
 cd "$(dirname "$0")" # core/
 [ -x "$HOME/.cargo/bin/rustup" ] && export PATH="$HOME/.cargo/bin:$PATH"
 # C deps (sqlite, blake3) build for the SDK version unless told; match project.yml.
 export IPHONEOS_DEPLOYMENT_TARGET=17.0
+export XROS_DEPLOYMENT_TARGET=26.0
 
 FEAT="--features mobile-ffi"
 T="../target"
@@ -16,6 +18,9 @@ T="../target"
 echo "▸ building static libs for device + simulator"
 cargo build --release $FEAT --target aarch64-apple-ios
 cargo build --release $FEAT --target aarch64-apple-ios-sim
+# Apple Vision Pro and its simulator: the same app target links these.
+cargo build --release $FEAT --target aarch64-apple-visionos
+cargo build --release $FEAT --target aarch64-apple-visionos-sim
 
 echo "▸ generating Swift bindings"
 cargo build $FEAT
@@ -35,6 +40,8 @@ rm -rf "$OUT"
 xcodebuild -create-xcframework \
   -library "$T/aarch64-apple-ios/release/libmembox_core.a" -headers "$HDR" \
   -library "$T/aarch64-apple-ios-sim/release/libmembox_core.a" -headers "$HDR" \
+  -library "$T/aarch64-apple-visionos/release/libmembox_core.a" -headers "$HDR" \
+  -library "$T/aarch64-apple-visionos-sim/release/libmembox_core.a" -headers "$HDR" \
   -output "$OUT"
 
 echo "✓ $OUT"

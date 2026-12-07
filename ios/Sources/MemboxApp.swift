@@ -6,6 +6,9 @@ struct MemboxApp: App {
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
+        #if os(visionOS)
+        VisionScenes(store: store)
+        #else
         WindowGroup {
             Root()
                 .environmentObject(store)
@@ -15,6 +18,7 @@ struct MemboxApp: App {
         }
         // Coming to the foreground is the moment to merge what the Mac wrote.
         .onChange(of: phase) { _, p in if p == .active { store.syncNow() } }
+        #endif
     }
 }
 

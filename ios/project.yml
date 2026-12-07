@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.membox
   deploymentTarget:
     iOS: "17.0"
+    visionOS: "26.0"
   createIntermediateGroups: true
 
 settings:
@@ -18,6 +19,12 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.membox.Membox
+        # Apple Vision Pro is the same target: Sources/VisionDeck.swift is its
+        # whole face, the rest is the phone's engine.
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator xros xrsimulator"
+        TARGETED_DEVICE_FAMILY: "1,2,7"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=xr*]": AppIcon-vision
         # Automatic signing with -allowProvisioningUpdates registers the App
         # ID, the App Group and the iCloud container on the portal.
         CODE_SIGN_STYLE: Automatic
@@ -81,6 +88,8 @@ targets:
         # An extension's id must be nested under its host app's id, or the
         # simulator refuses the install ("Mismatched bundle IDs").
         PRODUCT_BUNDLE_IDENTIFIER: com.membox.Membox.share
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator xros xrsimulator"
+        TARGETED_DEVICE_FAMILY: "1,2,7"
         CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: KF53B4S5HD
     sources:

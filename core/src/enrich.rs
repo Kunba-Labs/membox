@@ -20,6 +20,13 @@ pub fn run(lib: &Arc<Library>, id: &str) {
     if item.trashed {
         return;
     }
+    // A queue entry can outlive its reason: a sync may have replaced the row
+    // with another device's finished or agent-queued copy since it was
+    // queued. Loading the page again would only undo that.
+    if !matches!(item.status.as_str(), "pending" | "fetching" | "enriching") {
+        log::info!("enrich {id}: already {} — skipped", item.status);
+        return;
+    }
     let started = std::time::Instant::now();
     log::info!("enrich {id} [{}] {}", item.kind, item.url.as_deref().unwrap_or(&item.title));
     let scratch = lib.data_dir.join("scratch").join(id);
@@ -59,6 +66,25 @@ pub fn run(lib: &Arc<Library>, id: &str) {
             }
         }
     }
+    // Two devices fetch now (the Mac and the iPad), and a sync can land the
+    // other one's finished row while this fetch was on the page. Theirs is
+    // done; saving ours over it would undo their filing.
+    // (One finished before this fetch began and not yet synced is caught on
+    // the other side: sync.rs drops a late `needsAgent` row.)
+    let Some(fresh) = lib.db.lock().get_item(id).ok().flatten().filter(|now| now.status == "fetching") else {
+        log::info!("  {id} was finished elsewhere mid-fetch — dropped");
+        return;
+    };
+    // The status says nothing about what the person did meanwhile: an item
+    // archived, renamed or tagged while its page was loading is still
+    // "fetching". Their fields come from the row as it is now, not from the
+    // copy this fetch started with.
+    let tags_at = item.meta["edited"]["tags"].clone();
+    crate::sync::carry_person_fields(&fresh, &mut item);
+    let retagged = item.meta["edited"]["tags"] != tags_at;
+    if let Some(o) = item.meta.as_object_mut() {
+        o.remove("needsAgent");
+    }
     log::info!(
         "  fetched {id} in {}ms — {} · {} · {}",
         t_fetch.elapsed().as_millis(),
@@ -92,15 +118,20 @@ pub fn run(lib: &Arc<Library>, id: &str) {
     }
     // ---- no-model tagging + filing: every paste gets these (§2.5) ----
     lib.apply_auto_tags(&mut item);
+    // Tags the person set while the page was loading are the last word: a
+    // machine tag may not bring back one they just removed.
+    if retagged {
+        item.tags = fresh.tags.clone();
+        item.auto_tags = fresh.auto_tags.clone();
+    }
     let _ = lib.db.lock().save_item(&item);
     lib.changed();
 
     // The agent stage is its own queue (§3.9): one CLI at a time, but *after*
     // everything pasted has a screenshot and a title. Twenty links stop looking
     // stuck within a minute instead of an hour.
-    let settings = lib.db.lock().settings().unwrap_or_default();
-    let wants_agent = !item.meta["skipAgent"].as_bool().unwrap_or(false)
-        && agent::by_key(&settings.agent).map(|a| which::which(a.binary).is_ok()).unwrap_or(false);
+    let skip = item.meta["skipAgent"].as_bool().unwrap_or(false);
+    let wants_agent = !skip && agent_here(lib);
     if wants_agent {
         item.status = "queued".into();
         let _ = lib.db.lock().save_item(&item);
@@ -109,7 +140,39 @@ pub fn run(lib: &Arc<Library>, id: &str) {
         log::info!("  queued {id} for the agent after {}ms", started.elapsed().as_millis());
         return;
     }
+    // Fetched by a host that cannot file (the iPad): the picture, title and
+    // text are here now, and the flag asks a device with an agent to do the
+    // rest when the row reaches it (sync.rs `merge_item`). That device reads
+    // the synced text and thumb; it does not load the page again.
+    // Not on a Mac: there "no agent" is the person's setting or a missing
+    // install, and the rules below file the item as they always have.
+    // Only a fetch that got something: with no picture and no text there is
+    // nothing for an agent to read, and the item ends "failed" as it would
+    // on a Mac, to be retried from there.
+    let usable = item.thumb.is_some() || item.body_text.is_some();
+    if !skip && usable && !lib.agent_host.load(std::sync::atomic::Ordering::Relaxed) {
+        item.meta["needsAgent"] = Value::Bool(true);
+    }
     finish(lib, item, started);
+}
+
+/// The no-model filing (§2.5): a folder by kind, when nothing else filed it.
+pub(crate) fn file_by_rule(lib: &Library, item: &mut Item) {
+    if item.folder_ids.is_empty() && item.meta["suggestedFolderId"].is_null() {
+        let folders = lib.db.lock().all_folders().unwrap_or_default();
+        if let Some((fid, why)) = crate::autotag::rule_folder(item, &folders) {
+            item.folder_ids.push(fid);
+            if item.agent_reason.is_none() {
+                item.agent_reason = Some(why);
+            }
+        }
+    }
+}
+
+/// Can this device run the agent lane chosen in Settings?
+pub(crate) fn agent_here(lib: &Library) -> bool {
+    let settings = lib.db.lock().settings().unwrap_or_default();
+    agent::by_key(&settings.agent).map(|a| which::which(a.binary).is_ok()).unwrap_or(false)
 }
 
 /// Did the second shot reach further down the page than the first? Unmeasurable
@@ -126,7 +189,7 @@ fn taller_than(full: &[u8], viewport: &[u8]) -> bool {
 /// flag a refetch set before the queue ever reached this item — losing that one
 /// made "Retake screenshot" spend an agent run every time.
 fn carried(meta: &Value) -> Vec<(String, Value)> {
-    ["hn", "reddit", "skipAgent"]
+    ["hn", "reddit", "skipAgent", "edited"]
         .iter()
         .filter(|k| !meta[**k].is_null())
         .map(|k| (k.to_string(), meta[*k].clone()))
@@ -144,9 +207,19 @@ pub fn run_agent(lib: &Arc<Library>, id: &str) {
     let screenshot = item.thumb.as_ref().and_then(|t| std::fs::read(lib.blob_path(t)).ok());
     let settings = lib.db.lock().settings().unwrap_or_default();
     let adapter = agent::by_key(&settings.agent);
+    // A row handed over by the iPad was never fetched here: no scratch yet.
+    let _ = std::fs::create_dir_all(&scratch);
     let skip_agent = item.meta["skipAgent"].as_bool().unwrap_or(false);
     item.meta["skipAgent"] = Value::Null;
     if let Some(ad) = adapter.filter(|a| !skip_agent && which::which(a.binary).is_ok()) {
+        // The agent is here, so the hand-off is answered. Saved now, not at
+        // the end: the row is read back from the database after the run, and
+        // a flag still on it would skip the fallback filing and send the
+        // finished item out asking for an agent again.
+        if let Some(o) = item.meta.as_object_mut() {
+            o.remove("needsAgent");
+        }
+        let _ = lib.db.lock().save_item(&item);
         lib.set_status(id, "enriching", None);
         let t_agent = std::time::Instant::now();
         match agent_stage(lib, &item, ad, &settings.local_model, &scratch, screenshot.as_deref()) {
@@ -170,14 +243,11 @@ pub fn run_agent(lib: &Arc<Library>, id: &str) {
 /// File it if nothing else did, settle on ready or failed, save, say so.
 /// Keeps the scratch dir: it is the debuggable trail (§3.9).
 fn finish(lib: &Arc<Library>, mut item: Item, started: std::time::Instant) {
-    if item.folder_ids.is_empty() && item.meta["suggestedFolderId"].is_null() {
-        let folders = lib.db.lock().all_folders().unwrap_or_default();
-        if let Some((fid, why)) = crate::autotag::rule_folder(&item, &folders) {
-            item.folder_ids.push(fid);
-            if item.agent_reason.is_none() {
-                item.agent_reason = Some(why);
-            }
-        }
+    // Waiting for another device's agent: the rule is its fallback, there,
+    // exactly as it is on a Mac working alone.
+    let handed_on = item.meta["needsAgent"].as_bool().unwrap_or(false);
+    if !handed_on {
+        file_by_rule(lib, &mut item);
     }
     item.status = if item.error.is_some() && item.thumb.is_none() && item.body_text.is_none() { "failed".into() } else { "ready".into() };
     let _ = lib.db.lock().save_item(&item);
@@ -916,7 +986,8 @@ fn urlencode(s: &str) -> String {
 
 /// Returns whether the agent produced a usable result.
 fn agent_stage(lib: &Arc<Library>, item: &Item, ad: &agent::Adapter, local_model: &str, scratch: &std::path::Path, screenshot: Option<&[u8]>) -> Result<bool, String> {
-    let folders = lib.db.lock().all_folders().map_err(|e| e.to_string())?;
+    // Archive is the person's "done", never somewhere an agent files.
+    let folders: Vec<_> = lib.db.lock().all_folders().map_err(|e| e.to_string())?.into_iter().filter(|f| f.id != Library::ARCHIVE_FOLDER).collect();
     let tags = lib.tag_counts();
     // This run's own MCP token: it may write this item and no other, however
     // many runs are in flight beside it.

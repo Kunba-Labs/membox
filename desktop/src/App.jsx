@@ -9,7 +9,7 @@ import TagCloud from "./components/TagCloud.jsx";
 import Settings from "./components/Settings.jsx";
 import Paste from "./components/Paste.jsx";
 import * as I from "./icons.jsx";
-import { useStore, actions, itemsIn } from "./store.js";
+import { useStore, actions, itemsIn, ARCHIVE } from "./store.js";
 import css from "./App.module.css";
 
 const isEditing = (el) =>
@@ -207,6 +207,9 @@ export default function App() {
       if (e.key === "Escape") return setSelected(new Set());
       if ((e.key === "Backspace" || e.key === "Delete") && selectedIds.length)
         return e.preventDefault(), view.id === "trash" ? actions.deleteForever(selectedIds) : actions.trash(selectedIds);
+      // E, as in mail: done with it.
+      if (e.key === "e" && !e.metaKey && selectedIds.length && view.id !== "trash" && view.id !== ARCHIVE)
+        return e.preventDefault(), actions.addToFolder(selectedIds, ARCHIVE);
       if (e.metaKey && e.key === "a") return e.preventDefault(), setSelected(new Set(shown.map((i) => i.id)));
       if (e.metaKey && e.key === "f") return e.preventDefault(), searchRef.current?.focus();
       if (e.metaKey && e.key === "i") return e.preventDefault(), setInspector((v) => !v);
@@ -235,6 +238,9 @@ export default function App() {
         "-",
         { label: "Retake screenshot", run: () => actions.refetch(ids) },
         { label: "Re-enrich (agent)", run: () => actions.reenrich(ids) },
+        !inTrash && (view.id === ARCHIVE
+          ? { label: "Take out of Archive", run: () => ids.forEach((i) => actions.removeFromFolder(i, ARCHIVE)) }
+          : { label: "Archive", run: () => actions.addToFolder(ids, ARCHIVE) }),
         "-",
         inTrash
           ? { label: "Put back", run: () => actions.trash(ids, false) }

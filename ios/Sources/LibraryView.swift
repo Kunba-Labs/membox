@@ -74,7 +74,7 @@ struct LibraryView: View {
     static let folderIcons = [
         "f-seed-watching": "film", "f-seed-reading": "books.vertical",
         "f-seed-listening": "headphones", "f-seed-travel": "globe.europe.africa",
-        "f-seed-build": "hammer", "f-seed-notes": "note.text",
+        "f-seed-build": "hammer", "f-seed-notes": "note.text", "f-seed-archive": "archivebox",
     ]
     static let emojiIcons = [
         "🛒": "cart", "🛍": "cart", "🎬": "film", "📚": "books.vertical", "📖": "book",
@@ -208,7 +208,6 @@ struct SyncSheet: View {
 struct CaptureButtons: ViewModifier {
     @EnvironmentObject var store: Store
     @State private var captured: (ids: [String], what: String)?
-    @State private var said = ""
     @State private var note: String?
 
     func body(content: Content) -> some View {
@@ -237,6 +236,18 @@ struct CaptureButtons: ViewModifier {
                 .padding(.bottom, 6)
             }
             .navigationDestination(item: $note) { NoteView(id: $0) }
+            .modifier(CaptureAsk(captured: $captured))
+    }
+}
+
+/// What a paste answers with, on the phone and on Apple Vision Pro alike.
+struct CaptureAsk: ViewModifier {
+    @EnvironmentObject var store: Store
+    @Binding var captured: (ids: [String], what: String)?
+    @State private var said = ""
+
+    func body(content: Content) -> some View {
+        content
             // The phone fetches nothing itself (§7.3), so say where the work
             // happens — and take the one question the desktop sheet asks,
             // "anything about these?", while it is fresh.

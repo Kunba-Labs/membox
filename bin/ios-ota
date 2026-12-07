@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# Development-signed builds of HEAD as install links on one page, on this Mac's
+# Tailscale name (port 8444).
+# iPhone and iPad share one build; Apple Vision Pro has its own. Publishing one
+# keeps the other on the page. Only devices registered on the team can install:
+# a Vision Pro registers when it is paired with Xcode once (Vision Pro:
+# Settings > General > Remote Devices; Mac: Xcode > Window > Devices).
+# Tailscale must be on while a device downloads.
+#
+#   bin/ios-ota                 build for iPhone and iPad, then publish
+#   bin/ios-ota vision          build for Apple Vision Pro, then publish
+#   bin/ios-ota --xcframework   rebuild the Rust core first (after core changes)
+#   bin/ios-ota --no-build      rebuild the page from the last builds
+set -euo pipefail
+cd "$(dirname "$0")/../ios"
+
+KEY_ID=${ASC_KEY_ID:-H9PLG58DB9}
+ISSUER=${ASC_ISSUER_ID:-d5f5385b-5e34-4d70-925d-0debd3a3e090}
+KEY=${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_${KEY_ID}.p8}
+ROOT=$PWD/build/ota
+SITE=$ROOT/site
+LOCAL_PORT=18772
+HTTPS_PORT=8444   # 8443 is taken by another app's page on the same Mac
+TS=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+
+PLAT=ios; BUILD=1
+for a in "$@"; do case $a in
+  vision) PLAT=vision ;; ios) PLAT=ios ;; --no-build) BUILD=0 ;;
+  --xcframework) ./bootstrap.sh ;;
+  -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+  *) echo "unknown arg: $a" >&2; exit 2 ;;
+esac; done
+
+dd_of() { echo "$ROOT/dd-$1"; }
+app_of() { [[ $1 == vision ]] && echo "$(dd_of vision)/Build/Products/Release-xros/Membox.app" || echo "$(dd_of ios)/Build/Products/Release-iphoneos/Membox.app"; }
+
+HOST=$("$TS" status --json | python3 -c "import json,sys; print(json.load(sys.stdin)['Self']['DNSName'].rstrip('.'))")
+BASE=https://$HOST:$HTTPS_PORT
+mkdir -p "$SITE"
+
+# A profile without the headset builds fine and then fails on it.
+if (( BUILD )) && [[ $PLAT == vision ]] && ! grep -q "Apple Vision Pro.*physical" <<<"$(xcrun devicectl list devices 2>/dev/null)"; then
+  echo "no Vision Pro paired with this Mac: pair it with Xcode first (Vision Pro: Settings > General > Remote Devices)"; exit 1
+fi
+
+if (( BUILD )); then
+  [ -d ../target/MemboxCore.xcframework ] || { echo "no xcframework: run with --xcframework" >&2; exit 1; }
+  dest='generic/platform=iOS'; [[ $PLAT == vision ]] && dest='generic/platform=visionOS'
+  xcodegen generate >/dev/null
+  echo "building $(git rev-parse --short HEAD) for ${PLAT}…"
+  rm -rf "$(app_of $PLAT)"   # a new profile alone does not sign the app again: the old seal then fails on the device
+  xcodebuild build -project Membox.xcodeproj -scheme Membox -configuration Release -destination "$dest" \
+    -derivedDataPath "$(dd_of $PLAT)" \
+    CURRENT_PROJECT_VERSION="$(git rev-list --count HEAD)" \
+    -allowProvisioningUpdates -authenticationKeyPath "$KEY" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" \
+    > "$ROOT/build-$PLAT.log" 2>&1 || { grep -E "error:" "$ROOT/build-$PLAT.log" | sort -u | head -20; echo "build failed, log: $ROOT/build-$PLAT.log"; exit 1; }
+
+  APP=$(app_of $PLAT); OUT=$SITE/$PLAT
+  codesign --verify --deep --strict "$APP" || { echo "the build's signature is not valid: not published"; exit 1; }
+  rm -rf "$OUT" "$ROOT/payload"; mkdir -p "$OUT" "$ROOT/payload/Payload"
+  cp -cR "$APP" "$ROOT/payload/Payload/"
+  (cd "$ROOT/payload" && zip -qry -1 "$OUT/Membox.ipa" Payload)
+  rm -rf "$ROOT/payload"
+  git rev-parse --short HEAD > "$OUT/commit"; date '+%-d %b %H:%M' > "$OUT/date"
+  VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist")
+  cat > "$OUT/manifest.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>items</key><array><dict>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$BASE/$PLAT/Membox.ipa?$(date +%s)</string></dict><dict><key>kind</key><string>display-image</string><key>url</key><string>$BASE/icon.png</string></dict><dict><key>kind</key><string>full-size-image</string><key>url</key><string>$BASE/icon-1024.png</string></dict></array>
+<key>metadata</key><dict><key>bundle-identifier</key><string>com.membox.Membox</string><key>bundle-version</key><string>$VERSION</string><key>kind</key><string>software</string><key>title</key><string>membox</string></dict>
+</dict></array></dict></plist>
+PLIST
+fi
+
+# The page: one card per build that exists.
+cp ../brand/generated/ios/AppIcon.appiconset/icon-1024.png "$SITE/icon-1024.png"
+sips -z 180 180 "$SITE/icon-1024.png" --out "$SITE/icon.png" >/dev/null
+card() {   # <folder> <title> <devices>
+  [[ -f "$SITE/$1/Membox.ipa" ]] || return 0
+  local size; size=$(du -m "$SITE/$1/Membox.ipa" | cut -f1)
+  cat <<CARD
+<section style="background:#17171c;border:1px solid #2c2c34;padding:20px 22px;margin:12px 0;text-align:left;display:flex;align-items:center;gap:16px">
+<div style="flex:1"><h2 style="font-size:19px;margin:0 0 4px">$2</h2><p style="color:#98979f;margin:0;font-size:14px">$3. Build $(cat "$SITE/$1/commit"), $(cat "$SITE/$1/date"), $size MB</p></div>
+<a style="background:#2d51e0;color:#f2f1ee;padding:12px 22px;font-weight:700;text-decoration:none" href="itms-services://?action=download-manifest&url=$BASE/$1/manifest.plist">Install</a></section>
+CARD
+}
+{
+  cat <<HEAD
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Install membox</title><link rel=apple-touch-icon href=icon.png><link rel=icon href=icon.png>
+<body style="background:#0d0d10;color:#f2f1ee;font:17px -apple-system,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh">
+<main style="width:min(560px,92vw);text-align:center"><img src="icon.png" width=96 height=96 alt="" style="display:block;margin:0 auto 12px"><h1 style="font-size:28px;margin:0 0 6px">membox</h1><p style="color:#98979f;margin:0 0 8px">Private builds. Install the one for this device.</p>
+HEAD
+  card ios "iPhone and iPad" "One build for both"
+  card vision "Apple Vision Pro" "visionOS"
+  cat <<FOOT
+<p style="color:#98979f;font-size:14px">Keep Tailscale on until the install finishes. Delete a TestFlight copy of membox first.</p></main>
+FOOT
+} > "$SITE/index.html"
+
+pkill -f "http.server $LOCAL_PORT" 2>/dev/null || true
+nohup python3 -m http.server "$LOCAL_PORT" --bind 127.0.0.1 --directory "$SITE" >"$ROOT/site.log" 2>&1 </dev/null &
+disown
+"$TS" serve --bg --https="$HTTPS_PORT" "http://127.0.0.1:$LOCAL_PORT" >/dev/null
+echo "$BASE/"

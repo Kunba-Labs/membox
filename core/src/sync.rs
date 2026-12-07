@@ -73,6 +73,43 @@ pub fn default_dir(_: &Path) -> Option<PathBuf> {
     None
 }
 
+/// What the person sets on an item, as `dispatch` stamps it
+/// (`meta.edited.<field>`) and as a late copy is merged field by field.
+pub(crate) const PERSON_FIELDS: [&str; 7] = ["title", "notes", "summary", "rating", "tags", "folderIds", "trashed"];
+
+/// Whatever the person set on `from` more recently than on `into` goes
+/// across, whole fields with their stamps: a tag removed or an item taken
+/// out of Archive stays removed, and a rating does not drag an old title
+/// along. A row's `updated_at` cannot decide this — a fetch or an agent run
+/// moves it too. Returns whether anything crossed.
+pub(crate) fn carry_person_fields(from: &Item, into: &mut Item) -> bool {
+    let mut any = false;
+    for f in PERSON_FIELDS {
+        let at = |m: &serde_json::Value| m["edited"][f].as_str().unwrap_or("").to_string();
+        if at(&from.meta) <= at(&into.meta) {
+            continue;
+        }
+        match f {
+            "title" => into.title = from.title.clone(),
+            "notes" => into.notes = from.notes.clone(),
+            "summary" => into.summary = from.summary.clone(),
+            "rating" => into.rating = from.rating,
+            // Which tags are the machine's travels with the list: a tag the
+            // person re-added there must not come out marked automatic.
+            "tags" => {
+                into.tags = from.tags.clone();
+                into.auto_tags = from.auto_tags.clone();
+            }
+            "folderIds" => into.folder_ids = from.folder_ids.clone(),
+            _ => into.trashed = from.trashed,
+        }
+        into.user_edited |= from.user_edited;
+        into.meta["edited"][f] = from.meta["edited"][f].clone();
+        any = true;
+    }
+    any
+}
+
 impl Library {
     pub fn device_id(&self) -> String {
         let p = self.data_dir.join("device-id");
@@ -225,16 +262,52 @@ impl Library {
             let thumb = it.thumb.as_deref().filter(|rel| self.pull_blob(rel, blobs)).map(str::to_string);
             let shot = it.page_shot.as_deref().filter(|rel| self.pull_blob(rel, &blobs.join("shots"))).map(str::to_string);
             let stale = local.as_ref().map(|l| l.updated_at < it.updated_at).unwrap_or(true);
+            let flagged = |m: &serde_json::Value| m["needsAgent"].as_bool().unwrap_or(false);
+            // A late result from the iPad: it fetched a page this device has
+            // already fetched and filed. Ours is the finished one. Keep it,
+            // and stamp it again so it is the row that travels back.
+            // A deletion is not a late result: that one goes through.
+            if let Some(l) = local.as_ref().filter(|l| stale && it.deleted_at.is_none() && flagged(&it.meta) && !flagged(&l.meta) && matches!(l.status.as_str(), "ready" | "queued" | "enriching")) {
+                log::info!("sync: {} came back unfiled from another device — kept ours", l.id);
+                // Ours for what the fetch and the agent made; theirs for
+                // each field the person set there later.
+                let mut keep = l.clone();
+                carry_person_fields(it, &mut keep);
+                let l = &keep;
+                self.db.lock().save_item(l).map_err(|e| e.to_string())?;
+                self.changed();
+                return Ok(false);
+            }
             if stale {
                 let mut row = it.clone();
                 row.thumb = thumb;
                 row.page_shot = shot;
-                let waiting = !row.trashed && matches!(row.status.as_str(), "pending" | "fetching" | "enriching" | "queued");
+                // Only "pending" is fetch work for whoever has a browser. The
+                // other three belong to the device that wrote them: it is on
+                // the page ("fetching") or past it and filing ("queued",
+                // "enriching"). With two fetching devices, taking those over
+                // loads the page a second time while the first is still busy.
+                // A fetch its device abandoned is picked up by age instead
+                // (`requeue_waiting`).
+                // Their row is the newer one, and it may be newer only for a
+                // fetch or a filing: what the person set here since they last
+                // set it there (an archive, a rating) stays. A row changed
+                // that way is no longer theirs, so it is stamped as ours and
+                // travels back.
+                let ours = local.as_ref().filter(|_| it.deleted_at.is_none()).map_or(false, |l| carry_person_fields(l, &mut row));
+                let waiting = !row.trashed && row.status == "pending";
                 self.db.lock().upsert_item_for_sync(&row).map_err(|e| e.to_string())?;
+                if ours {
+                    self.db.lock().save_item(&row).map_err(|e| e.to_string())?;
+                    self.changed();
+                }
                 // Something another device could not finish — the phone has no
                 // browser, so everything it captures arrives "waiting for a
                 // browser" (§7.3). This is the device that can: put it on the
                 // queue, or it sits pending forever with nobody looking at it.
+                // Fetched by a device with a browser and no agent (the iPad):
+                // the page is read and only the filing is owed.
+                self.adopt_handoff(row.clone());
                 if waiting && self.browser.available() {
                     log::info!("sync: taking over {} ({})", row.id, row.status);
                     self.queue_fetch(&row.id);
@@ -420,6 +493,151 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("the desktop never tried to fetch the phone's link: {:?}", seen.lock());
+    }
+
+    /// The iPad has a browser and no agent: what it fetches is flagged for a
+    /// device that can file it, and a second device that cannot must leave it
+    /// alone, or the two pass the row back and forth for ever.
+    #[test]
+    fn a_fetch_without_an_agent_asks_for_one_and_only_an_agent_host_answers() {
+        let shared = tempfile::tempdir().unwrap();
+        let open = |seen: &Arc<parking_lot::Mutex<Vec<String>>>| {
+            let dir = tempfile::tempdir().unwrap();
+            let l = Library::open(dir.path(), Arc::new(RecordingBrowser(seen.clone()))).unwrap();
+            l.dispatch("settings", json!({ "agent": "off", "syncEnabled": true, "syncDir": shared.path().display().to_string() })).unwrap();
+            std::mem::forget(dir);
+            l
+        };
+        let other_seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // A browser that reads the page: only a fetch that got something is
+        // handed on. (No picture — the text is enough for an agent.)
+        struct ReadingBrowser;
+        impl crate::browser::Browser for ReadingBrowser {
+            fn navigate(&self, _: &str) -> crate::browser::Result<()> {
+                Ok(())
+            }
+            fn eval(&self, _: &str) -> crate::browser::Result<String> {
+                Ok(r#"{"title":"A page","text":"words on the page","height":800,"links":[]}"#.into())
+            }
+            fn snapshot_png(&self, _: bool) -> crate::browser::Result<Vec<u8>> {
+                Err(crate::browser::BrowserError("no picture".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Library::open(dir.path(), Arc::new(ReadingBrowser)).unwrap();
+        pad.dispatch("settings", json!({ "agent": "off", "syncEnabled": true, "syncDir": shared.path().display().to_string() })).unwrap();
+        std::mem::forget(dir);
+        pad.agent_host.store(false, std::sync::atomic::Ordering::Relaxed); // as ffi.rs opens it on iOS
+        let other = open(&other_seen); // a Mac with the agent switched off
+        crate::seed::seed(&other).unwrap(); // somewhere for the rule to file into
+
+        let id = pad.capture(CaptureInput { text: "https://example.com/read-on-the-sofa".into(), ..Default::default() }).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let done = loop {
+            let it = pad.db.lock().get_item(&id).unwrap().unwrap();
+            if matches!(it.status.as_str(), "ready" | "failed") {
+                break it;
+            }
+            assert!(std::time::Instant::now() < deadline, "the fetch never finished: {}", it.status);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(done.meta["needsAgent"], json!(true));
+
+        pad.sync_export().unwrap();
+        assert_eq!(other.sync_import().unwrap(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(other_seen.lock().is_empty(), "a hand-off is filing work, never a second fetch: {:?}", other_seen.lock());
+        // With its agent off, the Mac answers with the rule, as for its own saves.
+        let filed = other.db.lock().get_item(&id).unwrap().unwrap();
+        assert!(filed.meta["needsAgent"].is_null());
+        assert!(!filed.folder_ids.is_empty(), "filed by rule");
+    }
+
+    /// A row the Mac is filing ("queued") reaches a device with a browser
+    /// and no agent. That is not fetch work.
+    #[test]
+    fn a_hand_off_in_progress_is_not_fetched_again() {
+        let shared = tempfile::tempdir().unwrap();
+        let mac = lib(shared.path());
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        let pad = Library::open(dir.path(), Arc::new(RecordingBrowser(seen.clone()))).unwrap();
+        pad.dispatch("settings", json!({ "agent": "off", "syncEnabled": true, "syncDir": shared.path().display().to_string() })).unwrap();
+        std::mem::forget(dir);
+
+        let id = mac.capture(CaptureInput { text: "https://example.com/being-filed".into(), ..Default::default() }).unwrap();
+        let mut row = mac.db.lock().get_item(&id).unwrap().unwrap();
+        // Flagged or not: "queued" is the Mac filing it, never fetch work.
+        row.status = "queued".into();
+        mac.db.lock().save_item(&row).unwrap();
+        mac.sync_export().unwrap();
+        assert_eq!(pad.sync_import().unwrap(), 1);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(seen.lock().is_empty(), "the iPad loaded a page that was only waiting for an agent: {:?}", seen.lock());
+    }
+
+    /// The Mac's finished row is newer than the iPad's copy, where the item
+    /// was archived meanwhile. The filing arrives; the archive stays.
+    #[test]
+    fn a_newer_row_does_not_undo_an_edit_made_here() {
+        let shared = tempfile::tempdir().unwrap();
+        let (mac, pad) = (lib(shared.path()), lib(shared.path()));
+        let id = pad.capture(CaptureInput { text: "https://example.com/archived-meanwhile".into(), ..Default::default() }).unwrap();
+        pad.sync_export().unwrap();
+        mac.sync_import().unwrap();
+
+        pad.dispatch("addToFolder", json!({ "ids": [id], "folderId": Library::ARCHIVE_FOLDER })).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut filed = mac.db.lock().get_item(&id).unwrap().unwrap();
+        filed.status = "ready".into();
+        filed.summary = Some("filed by the agent".into());
+        mac.db.lock().save_item(&filed).unwrap();
+        mac.sync_export().unwrap();
+        pad.sync_import().unwrap();
+
+        let got = pad.db.lock().get_item(&id).unwrap().unwrap();
+        assert_eq!(got.summary.as_deref(), Some("filed by the agent"));
+        assert!(got.folder_ids.contains(&Library::ARCHIVE_FOLDER.to_string()), "the archive made here stays");
+    }
+
+    /// The Mac fetched and filed a link; the iPad, which had not synced yet,
+    /// fetched it too and its unfiled copy arrives later and newer. It must
+    /// not replace the filed one (and so never earns a second agent run).
+    #[test]
+    fn a_late_unfiled_copy_does_not_replace_the_filed_one() {
+        let shared = tempfile::tempdir().unwrap();
+        let (mac, pad) = (lib(shared.path()), lib(shared.path()));
+        let id = pad.capture(CaptureInput { text: "https://example.com/fetched-twice".into(), ..Default::default() }).unwrap();
+        pad.sync_export().unwrap();
+        mac.sync_import().unwrap();
+
+        let mut filed = mac.db.lock().get_item(&id).unwrap().unwrap();
+        filed.status = "ready".into();
+        filed.summary = Some("filed by the agent".into());
+        mac.db.lock().save_item(&filed).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut late = pad.db.lock().get_item(&id).unwrap().unwrap();
+        late.status = "ready".into();
+        late.meta["needsAgent"] = json!(true);
+        pad.db.lock().save_item(&late).unwrap();
+        // Rated on the iPad before it synced: the person's, and the newest.
+        pad.dispatch("setRating", json!({ "id": id, "rating": 4 })).unwrap();
+        pad.sync_export().unwrap();
+        // The clocks are in milliseconds and the merge wants a later one.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        mac.sync_import().unwrap();
+
+        let kept = mac.db.lock().get_item(&id).unwrap().unwrap();
+        assert_eq!(kept.summary.as_deref(), Some("filed by the agent"));
+        assert!(kept.meta["needsAgent"].is_null());
+        assert_eq!(kept.rating, 4, "what the person did on the iPad is kept");
+        assert_eq!(kept.title, filed.title, "and only that: the rating does not bring the iPad's other fields");
+
+        // ...and the filed row is the one the iPad ends up with.
+        mac.sync_export().unwrap();
+        pad.sync_import().unwrap();
+        assert_eq!(pad.db.lock().get_item(&id).unwrap().unwrap().summary.as_deref(), Some("filed by the agent"));
     }
 
     /// A thumb that iCloud has not materialised yet must not be lost for good.

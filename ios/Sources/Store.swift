@@ -22,16 +22,23 @@ final class Store: ObservableObject {
     /// "frozen right after start" you get for free. So the window paints first
     /// and the library arrives when it arrives.
     ///
-    /// No browser is passed: the phone is a viewer (§7.3). Anything captured
-    /// here waits for the Mac to fetch it, which is what NoBrowser means — and
-    /// it takes the offscreen WKWebView, its main-queue hops and its crash out
-    /// of the app entirely.
+    /// The phone and Apple Vision Pro pass no browser: they are viewers
+    /// (§7.3), and what is captured there waits for a device that has one.
+    /// The iPad has one (`PageBrowser`) and reads the page itself. Nothing of
+    /// it is built here — it makes its web view on the first page, from the
+    /// core's worker thread, which is what keeps the phone's old launch crash
+    /// out of this initialiser.
     init() {
         try? FileManager.default.createDirectory(at: AppGroup.dataDir, withIntermediateDirectories: true)
         let dir = AppGroup.dataDir.path
+        #if os(iOS)
+        let browser: HostBrowser? = UIDevice.current.userInterfaceIdiom == .pad ? PageBrowser() : nil
+        #else
+        let browser: HostBrowser? = nil
+        #endif
         Task.detached(priority: .userInitiated) {
             do {
-                let core = try MemboxCore.open(dataDir: dir, browser: nil)
+                let core = try MemboxCore.open(dataDir: dir, browser: browser)
                 await MainActor.run {
                     self.core = core
                     core.setListener(listener: Listener { [weak self] in Task { @MainActor in self?.refresh() } })
@@ -275,8 +282,18 @@ final class Store: ObservableObject {
         return f.name
     }
 
+    /// "Done" — the core's `Library::ARCHIVE_FOLDER`. Out of every view but
+    /// its own; a search still finds it.
+    static let archive = "f-seed-archive"
+
+    func archive(_ id: String, _ on: Bool = true) {
+        dispatch(on ? "addToFolder" : "removeFromFolder", ["ids": [id], "folderId": Self.archive])
+    }
+
     func items(in view: LibraryView.Selection, query: String) -> [Item] {
-        let live = items.filter { !$0.trashed }
+        let searching = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let hide = view != .folder(Self.archive) && !searching
+        let live = items.filter { !$0.trashed && !(hide && $0.folderIds.contains(Self.archive)) }
         var out: [Item]
         switch view {
         case .all: out = live
