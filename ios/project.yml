@@ -9,6 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    # The build number; bin/ios-ota passes the time of the build.
+    CURRENT_PROJECT_VERSION: 1
     # The static Rust lib needs these.
     OTHER_LDFLAGS: ["-lc++"]
 
@@ -39,6 +41,7 @@ targets:
       path: Membox-Info.plist
       properties:
         CFBundleDisplayName: membox
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # §9.4 — flat ground + centred mark, no storyboard.
         UILaunchScreen:
           UIColorName: LaunchBackground
@@ -100,6 +103,7 @@ targets:
       path: MemboxShare-Info.plist
       properties:
         CFBundleDisplayName: Add to membox
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController

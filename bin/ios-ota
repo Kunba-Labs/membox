@@ -12,7 +12,8 @@
 #   bin/ios-ota --xcframework   rebuild the Rust core first (after core changes)
 #   bin/ios-ota --no-build      rebuild the page from the last builds
 set -euo pipefail
-cd "$(dirname "$0")/../ios"
+SELF=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+cd "$(dirname "$SELF")/../ios"
 
 KEY_ID=${ASC_KEY_ID:-H9PLG58DB9}
 ISSUER=${ASC_ISSUER_ID:-d5f5385b-5e34-4d70-925d-0debd3a3e090}
@@ -27,10 +28,12 @@ PLAT=ios; BUILD=1
 for a in "$@"; do case $a in
   vision) PLAT=vision ;; ios) PLAT=ios ;; --no-build) BUILD=0 ;;
   --xcframework) ./bootstrap.sh ;;
-  -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,13p' "$SELF"; exit 0 ;;
   *) echo "unknown arg: $a" >&2; exit 2 ;;
 esac; done
 
+builds() { find "$SITE" -maxdepth 1 -type d -name "$1-[0-9]*" | sort; }   # oldest first; nothing is not an error
+latest() { builds "$1" | tail -1; }
 dd_of() { echo "$ROOT/dd-$1"; }
 app_of() { [[ $1 == vision ]] && echo "$(dd_of vision)/Build/Products/Release-xros/Membox.app" || echo "$(dd_of ios)/Build/Products/Release-iphoneos/Membox.app"; }
 
@@ -39,7 +42,17 @@ BASE=https://$HOST:$HTTPS_PORT
 mkdir -p "$SITE"
 
 # A profile without the headset builds fine and then fails on it.
-if (( BUILD )) && [[ $PLAT == vision ]] && ! grep -q "Apple Vision Pro.*physical" <<<"$(xcrun devicectl list devices 2>/dev/null)"; then
+paired_headset() {
+  local j; j=$(mktemp)
+  xcrun devicectl list devices --json-output "$j" >/dev/null 2>&1 || true
+  python3 -c '
+import json, sys
+try: ds = json.load(open(sys.argv[1]))["result"]["devices"]
+except Exception: ds = []
+sys.exit(0 if any(d.get("hardwareProperties", {}).get("reality") == "physical" and d.get("hardwareProperties", {}).get("platform") in ("visionOS", "xrOS") for d in ds) else 1)' "$j"
+  local ok=$?; rm -f "$j"; return $ok
+}
+if (( BUILD )) && [[ $PLAT == vision ]] && ! paired_headset; then
   echo "no Vision Pro paired with this Mac: pair it with Xcode first (Vision Pro: Settings > General > Remote Devices)"; exit 1
 fi
 
@@ -47,56 +60,109 @@ if (( BUILD )); then
   [ -d ../target/MemboxCore.xcframework ] || { echo "no xcframework: run with --xcframework" >&2; exit 1; }
   dest='generic/platform=iOS'; [[ $PLAT == vision ]] && dest='generic/platform=visionOS'
   xcodegen generate >/dev/null
+  # The build number only goes up, also for a second build of one commit:
+  # the device takes a manifest with the number it has as nothing new.
+  NUMBER=$(date +%s)
+  LAST=$(latest $PLAT); LAST=${LAST##*-}
+  if [[ -n $LAST ]] && (( NUMBER <= LAST )); then NUMBER=$((LAST + 1)); fi
   echo "building $(git rev-parse --short HEAD) for ${PLAT}…"
-  rm -rf "$(app_of $PLAT)"   # a new profile alone does not sign the app again: the old seal then fails on the device
+  # A new profile alone does not sign a bundle again, and the old seal then
+  # fails on the device ("integrity could not be verified"). The share
+  # extension is its own bundle beside the app: both go.
+  rm -rf "$(dirname "$(app_of $PLAT)")"
   xcodebuild build -project Membox.xcodeproj -scheme Membox -configuration Release -destination "$dest" \
     -derivedDataPath "$(dd_of $PLAT)" \
-    CURRENT_PROJECT_VERSION="$(git rev-list --count HEAD)" \
+    CURRENT_PROJECT_VERSION="$NUMBER" \
     -allowProvisioningUpdates -authenticationKeyPath "$KEY" -authenticationKeyID "$KEY_ID" -authenticationKeyIssuerID "$ISSUER" \
     > "$ROOT/build-$PLAT.log" 2>&1 || { grep -E "error:" "$ROOT/build-$PLAT.log" | sort -u | head -20; echo "build failed, log: $ROOT/build-$PLAT.log"; exit 1; }
 
-  APP=$(app_of $PLAT); OUT=$SITE/$PLAT
+  # Each build has its own address, so a manifest can only ever fetch the
+  # package it was written for.
+  APP=$(app_of $PLAT); OUT=$SITE/$PLAT-$NUMBER
   codesign --verify --deep --strict "$APP" || { echo "the build's signature is not valid: not published"; exit 1; }
-  rm -rf "$OUT" "$ROOT/payload"; mkdir -p "$OUT" "$ROOT/payload/Payload"
+  # Checked before anything published is touched.
+  for b in "$APP" "$APP/PlugIns/MemboxShare.appex"; do
+    [[ $(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$b/Info.plist") == "$NUMBER" ]] || { echo "$(basename "$b") does not carry this build's number: not published"; exit 1; }
+  done
+  # Packaged beside the site and moved in whole: a failed zip keeps the last
+  # working build, and a device never downloads half a file.
+  NEW=$ROOT/staged-$PLAT
+  rm -rf "$NEW" "$ROOT/payload"; mkdir -p "$NEW" "$ROOT/payload/Payload"
   cp -cR "$APP" "$ROOT/payload/Payload/"
-  (cd "$ROOT/payload" && zip -qry -1 "$OUT/Membox.ipa" Payload)
+  (cd "$ROOT/payload" && zip -qry -1 "$NEW/Membox.ipa" Payload)
   rm -rf "$ROOT/payload"
-  git rev-parse --short HEAD > "$OUT/commit"; date '+%-d %b %H:%M' > "$OUT/date"
-  VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Info.plist")
-  cat > "$OUT/manifest.plist" <<PLIST
+  git rev-parse --short HEAD > "$NEW/commit"; date '+%-d %b %H:%M' > "$NEW/date"
+  # The device compares this with what it has installed: the build number.
+  VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleVersion" "$APP/Info.plist")
+  cat > "$NEW/manifest.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict><key>items</key><array><dict>
-<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$BASE/$PLAT/Membox.ipa?$(date +%s)</string></dict><dict><key>kind</key><string>display-image</string><key>url</key><string>$BASE/icon.png</string></dict><dict><key>kind</key><string>full-size-image</string><key>url</key><string>$BASE/icon-1024.png</string></dict></array>
+<key>assets</key><array><dict><key>kind</key><string>software-package</string><key>url</key><string>$BASE/$PLAT-$NUMBER/Membox.ipa</string></dict><dict><key>kind</key><string>display-image</string><key>url</key><string>$BASE/icon.png</string></dict><dict><key>kind</key><string>full-size-image</string><key>url</key><string>$BASE/icon-1024.png</string></dict></array>
 <key>metadata</key><dict><key>bundle-identifier</key><string>com.membox.Membox</string><key>bundle-version</key><string>$VERSION</string><key>kind</key><string>software</string><key>title</key><string>membox</string></dict>
 </dict></array></dict></plist>
 PLIST
+  [[ ! -e $OUT ]] || { echo "$OUT is already published: not replaced"; exit 1; }
+  mv "$NEW" "$OUT"
 fi
 
 # The page: one card per build that exists.
 cp ../brand/generated/ios/AppIcon.appiconset/icon-1024.png "$SITE/icon-1024.png"
 sips -z 180 180 "$SITE/icon-1024.png" --out "$SITE/icon.png" >/dev/null
-card() {   # <folder> <title> <devices>
-  [[ -f "$SITE/$1/Membox.ipa" ]] || return 0
-  local size; size=$(du -m "$SITE/$1/Membox.ipa" | cut -f1)
+# The colours are the app's: the Bauhaus block of tokens.css, read here so the
+# page cannot drift from it.
+tokens() {
+  for t in ground panel rule text text-2 accent on-accent btn-bg btn-fg btn-line; do
+    grep -m1 -E "^  --$t:" ../desktop/src/tokens.css
+  done
+}
+card() {   # <platform> <title> <devices>
+  local dir; dir=$(latest "$1"); [[ -n $dir ]] || return 0
+  local size; size=$(du -m "$dir/Membox.ipa" | cut -f1)
+  set -- "$(basename "$dir")" "$2" "$3"
   cat <<CARD
-<section style="background:#17171c;border:1px solid #2c2c34;padding:20px 22px;margin:12px 0;text-align:left;display:flex;align-items:center;gap:16px">
-<div style="flex:1"><h2 style="font-size:19px;margin:0 0 4px">$2</h2><p style="color:#98979f;margin:0;font-size:14px">$3. Build $(cat "$SITE/$1/commit"), $(cat "$SITE/$1/date"), $size MB</p></div>
-<a style="background:#2d51e0;color:#f2f1ee;padding:12px 22px;font-weight:700;text-decoration:none" href="itms-services://?action=download-manifest&url=$BASE/$1/manifest.plist">Install</a></section>
+<section>
+<div style="flex:1"><h2 style="font-size:19px;margin:0 0 4px">$2</h2><p class="dim" style="margin:0;font-size:14px">$3. Build $(cat "$SITE/$1/commit"), $(cat "$SITE/$1/date"), $size MB</p></div>
+<a class="install" href="itms-services://?action=download-manifest&url=$BASE/$1/manifest.plist">Install</a></section>
 CARD
 }
 {
   cat <<HEAD
 <!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Install membox</title><link rel=apple-touch-icon href=icon.png><link rel=icon href=icon.png>
-<body style="background:#0d0d10;color:#f2f1ee;font:17px -apple-system,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh">
-<main style="width:min(560px,92vw);text-align:center"><img src="icon.png" width=96 height=96 alt="" style="display:block;margin:0 auto 12px"><h1 style="font-size:28px;margin:0 0 6px">membox</h1><p style="color:#98979f;margin:0 0 8px">Private builds. Install the one for this device.</p>
+<style>
+:root {
+$(tokens)
+}
+body { background: var(--ground); color: var(--text); font: 17px -apple-system, sans-serif; margin: 0; display: grid; place-items: center; min-height: 100vh }
+section { background: var(--panel); border: 1px solid var(--rule); padding: 20px 22px; margin: 12px 0; text-align: left; display: flex; align-items: center; gap: 16px }
+.dim { color: var(--text-2) }
+/* The app's button: the border answers the pointer (Inspector .btn:hover). */
+.install { background: var(--btn-bg); color: var(--btn-fg); border: 1px solid var(--btn-line); padding: 12px 22px; font-weight: 700; text-decoration: none }
+.install:hover, .install:focus-visible { border-color: var(--text) }
+</style>
+<body>
+<main style="width:min(560px,92vw);text-align:center"><img src="icon.png" width=96 height=96 alt="" style="display:block;margin:0 auto 12px"><h1 style="font-size:28px;margin:0 0 6px">membox</h1><p class="dim" style="margin:0 0 8px">Private builds.</p>
 HEAD
-  card ios "iPhone and iPad" "One build for both"
-  card vision "Apple Vision Pro" "visionOS"
-  cat <<FOOT
-<p style="color:#98979f;font-size:14px">Keep Tailscale on until the install finishes. Delete a TestFlight copy of membox first.</p></main>
-FOOT
-} > "$SITE/index.html"
+  if [[ -z $(latest ios)$(latest vision) ]]; then
+    echo '<section><p class="dim" style="margin:0">No build is published yet. Run bin/ios-ota on the Mac.</p></section></main>'
+  else
+    card ios "iPhone and iPad" "One build for both"
+    card vision "Apple Vision Pro" "visionOS"
+    # Installing over the copy that is there keeps its library. Deleting the
+    # app deletes the library on that device, so that is not what is asked.
+    echo '<p class="dim" style="font-size:14px">Install the build for this device, and keep Tailscale on until the install finishes. The build replaces the membox on this device and keeps its library.</p></main>'
+  fi
+} > "$SITE/index.html.new"
+# The page turns to the new build in one step, when its files are all there.
+mv "$SITE/index.html.new" "$SITE/index.html"
+# A package stays a day after a newer one replaced it, for an install started
+# from an older page; the newest one of each platform stays for good.
+for p in ios vision; do
+  builds "$p" | sed -e '$d' | while read -r old; do
+    if [[ -n $(find "$old" -maxdepth 0 -mmin +1440) ]]; then rm -rf "$old"; fi
+  done
+done
+rm -rf "$SITE/ios" "$SITE/vision"   # from before builds had their own address
 
 pkill -f "http.server $LOCAL_PORT" 2>/dev/null || true
 nohup python3 -m http.server "$LOCAL_PORT" --bind 127.0.0.1 --directory "$SITE" >"$ROOT/site.log" 2>&1 </dev/null &
