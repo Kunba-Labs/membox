@@ -139,6 +139,7 @@ struct DeckView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @State private var captured: (ids: [String], what: String)?
+    @GestureState private var pull: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 18) {
@@ -177,33 +178,47 @@ struct DeckView: View {
         [item.domain, "\(deck.index + 1) of \(deck.order.count)"].compactMap { $0 }.joined(separator: " · ")
     }
 
+    /// A value for the place `p` from the front. A place is a fraction while
+    /// a finger pulls the row, so a card is between two places, not at one.
+    private func mix(_ v: [Double], _ p: Double) -> Double {
+        let a = min(abs(p), Double(v.count - 1)), i = Int(a), j = min(i + 1, v.count - 1)
+        return v[i] + (v[j] - v[i]) * (a - Double(i))
+    }
+
     /// Five cards: the front one flat, two each side turned away and dimmed.
+    /// A card is its save, not its place: on a turn it travels to the next
+    /// place, and the row follows the finger until it lets go.
     private var cards: some View {
-        ZStack {
-            ForEach([-2, 2, -1, 1, 0], id: \.self) { d in
-                if deck.shows(d), let item = store.item(deck.at(d)) {
-                    let side = abs(d)
-                    Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: {
-                        Card(item: item, big: d == 0)
-                    }
-                    .buttonStyle(.plain)
-                    .frame(width: [380, 280, 200][side], height: [460, 350, 250][side])
-                    .rotation3DEffect(.degrees(Double(-d) * [0, 38, 26][side]), axis: (0, 1, 0))
-                    .offset(x: CGFloat(d.signum()) * [0, 330, 570][side])
-                    // ponytail: shallow. A plain window clips what sits far
-                    // behind its plane; the outer pair vanished at -200.
-                    .offset(z: [0, -30, -60][side])
-                    .opacity([1, 0.8, 0.45][side])
-                    .accessibilityLabel("\(item.kindLabel), \(item.title)")
-                    .accessibilityHint(d == 0 ? "Opens the page" : "Brings this one to the front")
+        let row = [-2, 2, -1, 1, 0].filter(deck.shows).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
+        return ZStack {
+            ForEach(row, id: \.1.id) { d, item in
+                let p = Double(d) + pull / 330, way: Double = p < 0 ? -1 : 1
+                Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: {
+                    Card(item: item, big: d == 0)
                 }
+                .buttonStyle(.plain)
+                .frame(width: mix([380, 280, 200, 160], p), height: mix([460, 350, 250, 200], p))
+                .rotation3DEffect(.degrees(-way * mix([0, 38, 52, 60], p)), axis: (0, 1, 0))
+                .offset(x: way * mix([0, 330, 570, 700], p))
+                // ponytail: shallow. A plain window clips what sits far
+                // behind its plane; the outer pair vanished at -200.
+                .offset(z: mix([0, -30, -60, -60], p))
+                .opacity(mix([1, 0.8, 0.45, 0], p))
+                .zIndex(-abs(p))
+                .accessibilityLabel("\(item.kindLabel), \(item.title)")
+                .accessibilityHint(d == 0 ? "Opens the page" : "Brings this one to the front")
             }
         }
         .frame(height: 460)
         .animation(.spring(duration: 0.45), value: deck.index)
-        .gesture(DragGesture(minimumDistance: 40).onEnded { g in
-            if abs(g.translation.width) > 80 { deck.turn(g.translation.width < 0 ? 1 : -1) }
-        })
+        .animation(.spring(duration: 0.45), value: pull == 0)
+        .gesture(DragGesture(minimumDistance: 20)
+            .updating($pull) { g, pull, _ in pull = g.translation.width }
+            .onEnded { g in
+                // A flick carries on to where it would have stopped.
+                let n = Int((-g.predictedEndTranslation.width / 330).rounded())
+                if n != 0 { deck.turn(max(-2, min(2, n))) }
+            })
     }
 
     private var sourceBar: some View {
@@ -299,6 +314,11 @@ struct Card: View {
             }
             if item.kind != "note", let ui = picture {
                 Color.clear.overlay(alignment: .top) { Image(uiImage: ui).resizable().aspectRatio(contentMode: .fill) }.clipped()
+                // The card in front plays its page, top to foot, as a tile does
+                // under the pointer on the Mac.
+                if big, let full = item.pageShot.flatMap({ store.blobURL($0) }).flatMap({ UIImage(contentsOfFile: $0.path) }) {
+                    PanShot(image: full).transition(.opacity.animation(.easeOut(duration: 0.25)))
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
                 Label3(item.kindLabel, color: Theme.text)
