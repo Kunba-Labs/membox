@@ -140,6 +140,7 @@ struct DeckView: View {
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @State private var captured: (ids: [String], what: String)?
     @GestureState private var pull: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         VStack(spacing: 18) {
@@ -190,9 +191,13 @@ struct DeckView: View {
     /// place, and the row follows the finger until it lets go.
     private var cards: some View {
         let row = [-2, 2, -1, 1, 0].filter(deck.shows).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
+        // A short deck has no card on one side: a pull that way has nothing
+        // to bring in, so the row waits and turns when the finger lets go.
+        // Reduce Motion: the cards change places at once, with no travel.
+        let follow = !still && deck.shows(pull > 0 ? -1 : 1) ? pull : 0
         return ZStack {
             ForEach(row, id: \.1.id) { d, item in
-                let p = Double(d) + pull / 330, way: Double = p < 0 ? -1 : 1
+                let p = Double(d) + follow / 330, way: Double = p < 0 ? -1 : 1
                 Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: {
                     Card(item: item, big: d == 0)
                 }
@@ -210,14 +215,17 @@ struct DeckView: View {
             }
         }
         .frame(height: 460)
-        .animation(.spring(duration: 0.45), value: deck.index)
-        .animation(.spring(duration: 0.45), value: pull == 0)
+        .animation(still ? nil : .spring(duration: 0.45), value: deck.index)
+        .animation(still ? nil : .spring(duration: 0.45), value: pull == 0)
         .gesture(DragGesture(minimumDistance: 20)
             .updating($pull) { g, pull, _ in pull = g.translation.width }
             .onEnded { g in
                 // A flick carries on to where it would have stopped.
                 let n = Int((-g.predictedEndTranslation.width / 330).rounded())
-                if n != 0 { deck.turn(max(-2, min(2, n))) }
+                // Two places only where a second card stands on that side: a
+                // short deck would wrap to the card from the other side.
+                let way = n < 0 ? -1 : 1
+                if n != 0, deck.order.count > 1 { deck.turn(abs(n) > 1 && deck.shows(2 * way) ? 2 * way : way) }
             })
     }
 
@@ -433,36 +441,55 @@ private struct WebPage: UIViewRepresentable {
 /// The room dims and the deck stands around you: seven cards on an arc 1.5 m
 /// away at eye height, the front one straight ahead with the bar under it.
 /// ponytail: turned with the buttons or by tapping a card, not by dragging
-/// the arc; a drag-to-spin gesture when the buttons feel slow.
+/// the arc; a drag-to-spin gesture when the buttons feel slow. A card moves
+/// straight to its next place, 24 degrees on: a chord, close enough to the arc.
 struct ArcView: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var deck: Deck
     @Environment(\.openWindow) private var openWindow
     private let slots = Array(-3...3)
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    /// Where the card `d` places from the front stands; the side ones a size down.
+    private func place(_ d: Int) -> Transform {
+        let a = Float(d) * 24 * .pi / 180
+        return Transform(scale: .init(repeating: d == 0 ? 1 : 0.81),
+                         rotation: simd_quatf(angle: -a, axis: [0, 1, 0]),
+                         translation: [1.5 * sin(a), 1.35, -1.5 * cos(a)])
+    }
 
     var body: some View {
-        RealityView { content, attachments in
-            for d in slots {
-                guard let e = attachments.entity(for: d) else { continue }
-                let a = Float(d) * 24 * .pi / 180
-                e.position = [1.5 * sin(a), 1.35, -1.5 * cos(a)]
-                e.orientation = simd_quatf(angle: -a, axis: [0, 1, 0])
-                content.add(e)
-            }
+        // A card is its save, as in the window: on a turn it travels along
+        // the arc to its next place.
+        let row = slots.filter(deck.shows).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
+        return RealityView { content, attachments in
+            let arc = Entity(); arc.name = "arc"
+            content.add(arc)
             if let bar = attachments.entity(for: "bar") {
                 bar.position = [0, 0.95, -1.4]
                 content.add(bar)
             }
+        } update: { content, attachments in
+            guard let arc = content.entities.first(where: { $0.name == "arc" }) else { return }
+            let ids = Set(row.map(\.1.id))
+            for old in arc.children where !ids.contains(old.name) { old.removeFromParent() }
+            for (d, item) in row {
+                guard let e = attachments.entity(for: item.id) else { continue }
+                if e.parent == nil || still {
+                    e.name = item.id; e.transform = place(d); arc.addChild(e)
+                } else {
+                    e.move(to: place(d), relativeTo: arc, duration: 0.45, timingFunction: .easeInOut)
+                }
+            }
         } attachments: {
-            ForEach(slots, id: \.self) { d in
-                Attachment(id: d) {
-                    if deck.shows(d), let item = store.item(deck.at(d)) {
-                        Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: { Card(item: item, big: d == 0) }
-                            .buttonStyle(.plain)
-                            .frame(width: d == 0 ? 420 : 340, height: d == 0 ? 520 : 430)
-                            .opacity(d == 0 ? 1 : 0.9 - Double(abs(d)) * 0.15)
-                            .environmentObject(store)
-                    }
+            ForEach(row, id: \.1.id) { d, item in
+                Attachment(id: item.id) {
+                    Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: { Card(item: item, big: d == 0) }
+                        .buttonStyle(.plain)
+                        .frame(width: 420, height: 520)
+                        .opacity(d == 0 ? 1 : 0.9 - Double(abs(d)) * 0.15)
+                        .animation(still ? nil : .easeInOut(duration: 0.45), value: d)
+                        .environmentObject(store)
                 }
             }
             Attachment(id: "bar") {
