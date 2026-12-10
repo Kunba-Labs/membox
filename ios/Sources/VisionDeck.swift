@@ -303,25 +303,31 @@ struct DeckView: View {
         // comes round: each card stands once, on the side nearer the front.
         let row = n == 0 ? [] : (Int(c.rounded(.down)) - 3 ... Int(c.rounded(.up)) + 3).filter { d in
             let r = Double(d) - c
-            return abs(r) < 3 && r > -Double(n) / 2 && r <= Double(n) / 2
+            // The third place too: a card there is a point, and grows from it.
+            return abs(r) <= 3 && r > -Double(n) / 2 && r <= Double(n) / 2
         }.compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
         return ZStack {
             ForEach(row, id: \.1.id) { d, item in
                 let p = Double(d) - c, way: Double = p < 0 ? -1 : 1
                 Button { pick(item.id) } label: {
-                    Card(item: item, big: d == 0)
+                    Card(item: item, big: true, front: d == 0)
                 }
                 .buttonStyle(.plain)
-                .frame(width: mix([380, 280, 200, 160], p), height: mix([460, 350, 250, 200], p))
+                // One layout for every place, and the card is scaled: a title
+                // that wraps anew at each width showed two settings at once.
+                .frame(width: 380, height: 460)
+                .scaleEffect(mix([1, 0.74, 0.53, 0], p))
+                .transition(.identity)
                 .rotation3DEffect(.degrees(-way * mix([0, 38, 52, 60], p)), axis: (0, 1, 0))
                 .offset(x: way * mix([0, 330, 570, 700], p))
                 // ponytail: shallow. A plain window clips what sits far
                 // behind its plane; the outer pair vanished at -200.
                 .offset(z: mix([0, -30, -60, -60], p))
-                // Dimmed, not see-through: the room behind must not show in a
-                // title. A card fades only as it leaves the row.
-                .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.ground.opacity(mix([0, 0.3, 0.55, 0.55], p))).allowsHitTesting(false))
-                .opacity(mix([1, 1, 1, 0], p))
+                // Dimmed in its own colours, with nothing see-through laid on
+                // it: a translucent layer on a card that stands behind was
+                // drawn over the card in front while the row moved. A card
+                // leaves the row by shrinking to nothing, never by fading.
+                .colorMultiply(Color(white: 1 - mix([0, 0.3, 0.55, 0.55], p)))
                 .zIndex(-abs(p))
                 .accessibilityLabel("\(item.kindLabel), \(item.title)")
                 .accessibilityHint("Opens its detail")
@@ -474,6 +480,8 @@ struct ActionBar: View {
 struct Card: View {
     let item: Item
     var big = false
+    /// The card in front: it plays its page and has the lighter rule.
+    var front: Bool?
     @EnvironmentObject var store: Store
 
     private var picture: UIImage? {
@@ -497,7 +505,7 @@ struct Card: View {
                 Color.clear.overlay(alignment: .top) { Image(uiImage: ui).resizable().aspectRatio(contentMode: .fill) }.clipped()
                 // The card in front plays its page, top to foot, as a tile does
                 // under the pointer on the Mac.
-                if big, let full = item.pageShot.flatMap({ store.blobURL($0) }).flatMap({ UIImage(contentsOfFile: $0.path) }) {
+                if front ?? big, let full = item.pageShot.flatMap({ store.blobURL($0) }).flatMap({ UIImage(contentsOfFile: $0.path) }) {
                     PanShot(image: full).transition(.opacity.animation(.easeOut(duration: 0.25)))
                 }
             }
@@ -508,13 +516,15 @@ struct Card: View {
             .foregroundStyle(Theme.text)
             .padding(big ? 20 : 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.ground.opacity(0.88))
+            // Solid: the picture under a see-through plate read as a ghost
+            // of the page behind the title.
+            .background(Theme.ground)
         }
         // Shape is the look's: square and ruled under Bauhaus, soft and
         // borderless under Glass (Theme mirrors tokens.css).
         .clipShape(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
-            .strokeBorder(big ? Theme.text3 : Theme.rule, lineWidth: Theme.tileBorder))
+            .strokeBorder(front ?? big ? Theme.text3 : Theme.rule, lineWidth: Theme.tileBorder))
         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
         .hoverEffect()
     }
