@@ -27,6 +27,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2,7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=xr*]": AppIcon-vision
+        MEMBOX_MANY_SCENES: "NO"
+        "MEMBOX_MANY_SCENES[sdk=xr*]": "YES"
         # Automatic signing with -allowProvisioningUpdates registers the App
         # ID, the App Group and the iCloud container on the portal.
         CODE_SIGN_STYLE: Automatic
@@ -48,7 +50,10 @@ targets:
           UIImageName: LaunchMark
           UIImageRespectsSafeAreaInsets: false
         UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: false
+          # One window on the phone and the iPad. Apple Vision Pro opens the
+          # detail window and the immersive arc beside the deck, and neither
+          # opens while this says no.
+          UIApplicationSupportsMultipleScenes: $(MEMBOX_MANY_SCENES)
         # The phone is portrait; the iPad must offer all four or App Store
         # Connect rejects the build (90474, iPad multitasking). This file is the
         # source of truth — xcodegen rewrites Membox-Info.plist on every build,

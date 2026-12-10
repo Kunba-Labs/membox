@@ -20,7 +20,7 @@ struct VisionScenes: SwiftUI.Scene {
             DeckView().modifier(Themed(store: store, deck: deck))
         }
         .windowStyle(.plain)
-        .defaultSize(width: 1360, height: 760)
+        .defaultSize(width: 1560, height: 760)
 
         Window("Page", id: "page") {
             PageView().modifier(Themed(store: store, deck: deck))
@@ -68,6 +68,8 @@ final class Deck: ObservableObject {
     @Published private(set) var order: [String] = []
     @Published var index = 0
     @Published var immersed = false
+    /// The same saves two ways: one in front, or all of them on a wall.
+    @Published var grid = false
 
     var current: String? { order.indices.contains(index) ? order[index] : nil }
 
@@ -83,6 +85,8 @@ final class Deck: ObservableObject {
     func shows(_ d: Int) -> Bool {
         d == 0 ? !order.isEmpty : order.count >= (d > 0 ? 2 * d : -2 * d + 1)
     }
+
+    func show(_ id: String) { if let i = order.firstIndex(of: id) { index = i } }
 
     func turn(_ d: Int) {
         guard !order.isEmpty else { return }
@@ -130,6 +134,58 @@ private extension View {
     }
 }
 
+/// One button, three weights. Primary is the one thing to do next and the
+/// only accent fill in a bar; secondary is everything else, on the panel;
+/// `on` is a switch that is set, inverted so it reads as a state and not as
+/// the primary. `round` is the pair that turns the deck.
+struct Press: ButtonStyle {
+    var primary = false, on = false, round = false
+
+    func makeBody(configuration c: Configuration) -> some View { Face(style: self, c: c) }
+
+    private struct Face: View {
+        let style: Press, c: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var enabled
+
+        private var shape: AnyShape {
+            style.round ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: Theme.look == .glass ? 22 : 0, style: .continuous))
+        }
+        private var ink: Color { style.primary ? Theme.onAccent : style.on ? Theme.ground : Theme.text }
+        private var fill: Color { style.primary ? Theme.accent : style.on ? Theme.text : Theme.panel2 }
+        private var line: Color { style.primary || style.on ? Color.clear : Theme.text3 }
+        // 60 points is the least the eyes pick out reliably.
+        private var wide: CGFloat? { style.round ? 72 : nil }
+        private var high: CGFloat { style.round ? 72 : 60 }
+        private var weight: Font.Weight { style.primary ? .bold : .medium }
+        private var dim: Double { !enabled ? 0.35 : c.isPressed ? 0.7 : 1 }
+        private var side: CGFloat { style.round ? 0 : style.primary ? 30 : 20 }
+
+        var body: some View {
+            c.label
+                .font(.body.weight(weight))
+                .labelStyle(Wide(iconOnly: style.round))
+                .foregroundStyle(ink)
+                .padding(.horizontal, side)
+                .frame(width: wide, height: high)
+                .background(fill, in: shape)
+                .overlay(shape.stroke(line, lineWidth: 1))
+                .contentShape(.hoverEffect, shape)
+                .hoverEffect()
+                .opacity(dim)
+        }
+    }
+
+    private struct Wide: LabelStyle {
+        let iconOnly: Bool
+        func makeBody(configuration c: Configuration) -> some View {
+            HStack(spacing: 8) {
+                c.icon.font(iconOnly ? .title2.weight(.semibold) : .body)
+                if !iconOnly { c.title }
+            }
+        }
+    }
+}
+
 // MARK: - The deck
 
 struct DeckView: View {
@@ -139,15 +195,31 @@ struct DeckView: View {
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @State private var captured: (ids: [String], what: String)?
-    @GestureState private var pull: CGFloat = 0
+    @GestureState private var hand: CGFloat = 0
+    @State private var demo: CGFloat = 0   // DEBUG: a scripted hand, see `rehearse`
+    private var pull: CGFloat { hand + demo }
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         VStack(spacing: 18) {
             if !store.ready {
                 ProgressView("Opening your library…")
+            } else if deck.immersed {
+                // The deck stands around you, with its own bar: a second
+                // row here would hang in front of it.
+                Color.clear
+            } else if deck.grid, deck.current != nil {
+                // The tiles carry their own titles: no caption under a wall.
+                wall
             } else if let item = store.item(deck.current) {
-                cards
+                // The pair that turns the deck stands at its two ends.
+                HStack(spacing: 20) {
+                    Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }
+                    cards.frame(width: 1360)
+                    Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right") }
+                }
+                .buttonStyle(Press(round: true))
+                .disabled(deck.order.count < 2)
                 VStack(spacing: 6) {
                     Text(caption(item)).font(.callout).foregroundStyle(.secondary)
                     if let s = item.summary, !s.isEmpty {
@@ -163,7 +235,7 @@ struct DeckView: View {
                     if deck.source == .all {
                         Text("What you archived is under Archive, in the menu above.").foregroundStyle(.secondary)
                     } else {
-                        Button("Show everything") { deck.source = .all }
+                        Button("Show everything") { deck.source = .all }.buttonStyle(Press(primary: true))
                     }
                 }
                 .padding(40).bar()
@@ -171,8 +243,39 @@ struct DeckView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .ornament(attachmentAnchor: .scene(.top)) { sourceBar }
-        .ornament(attachmentAnchor: .scene(.bottom)) { ActionBar(openLabel: "Open") { openWindow(id: "page") } }
+        .ornament(visibility: deck.immersed ? .hidden : .automatic, attachmentAnchor: .scene(.bottom)) {
+            ActionBar(openLabel: "Open", turns: false) { openWindow(id: "page") }
+        }
         .modifier(CaptureAsk(captured: $captured))
+        #if DEBUG
+        .task { await rehearse() }
+        #endif
+    }
+
+    /// A card is picked: it comes to the front and its detail opens beside
+    /// the deck. One tap, on any card, in the row or on the wall.
+    private func pick(_ id: String) {
+        deck.show(id)
+        openWindow(id: "page")
+    }
+
+    /// The classical view: every save of the source on one wall, in the
+    /// deck's order. The one the deck is on is ruled in the accent.
+    private var wall: some View {
+        // The deck's own card, not the iPad's tile: a title here is read
+        // from across a room.
+        Masonry(items: deck.order.compactMap { store.item($0) }, column: 300) { item in
+            Button { pick(item.id) } label: {
+                Card(item: item).aspectRatio(4.0 / 5.0, contentMode: .fit)
+                    .overlay(Rectangle().strokeBorder(Theme.accent, lineWidth: item.id == deck.current ? 4 : 0))
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens its detail")
+        }
+        .frame(maxWidth: 1360)
+        .bar()
+        // Clear of the two bars, which stand half over the window's edges.
+        .padding(.vertical, 56)
     }
 
     private func caption(_ item: Item) -> String {
@@ -186,19 +289,26 @@ struct DeckView: View {
         return v[i] + (v[j] - v[i]) * (a - Double(i))
     }
 
+    private let step = 330.0   // points of hand travel for one place
+
     /// Five cards: the front one flat, two each side turned away and dimmed.
-    /// A card is its save, not its place: on a turn it travels to the next
-    /// place, and the row follows the finger until it lets go.
+    /// A card is its save, not its place. The row is under the hand: it moves
+    /// with the drag for as many places as the hand goes, forward and back,
+    /// and comes to rest on the nearest card when the hand lets go.
     private var cards: some View {
-        let row = [-2, 2, -1, 1, 0].filter(deck.shows).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
-        // A short deck has no card on one side: a pull that way has nothing
-        // to bring in, so the row waits and turns when the finger lets go.
         // Reduce Motion: the cards change places at once, with no travel.
-        let follow = !still && deck.shows(pull > 0 ? -1 : 1) ? pull : 0
+        let n = deck.order.count, follow = !still && n > 1 ? pull : 0
+        let c = -follow / step   // the place in front now, a fraction mid-drag
+        // The places within three of the front. A deck shorter than that
+        // comes round: each card stands once, on the side nearer the front.
+        let row = n == 0 ? [] : (Int(c.rounded(.down)) - 3 ... Int(c.rounded(.up)) + 3).filter { d in
+            let r = Double(d) - c
+            return abs(r) < 3 && r > -Double(n) / 2 && r <= Double(n) / 2
+        }.compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
         return ZStack {
             ForEach(row, id: \.1.id) { d, item in
-                let p = Double(d) + follow / 330, way: Double = p < 0 ? -1 : 1
-                Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: {
+                let p = Double(d) - c, way: Double = p < 0 ? -1 : 1
+                Button { pick(item.id) } label: {
                     Card(item: item, big: d == 0)
                 }
                 .buttonStyle(.plain)
@@ -208,29 +318,78 @@ struct DeckView: View {
                 // ponytail: shallow. A plain window clips what sits far
                 // behind its plane; the outer pair vanished at -200.
                 .offset(z: mix([0, -30, -60, -60], p))
-                .opacity(mix([1, 0.8, 0.45, 0], p))
+                // Dimmed, not see-through: the room behind must not show in a
+                // title. A card fades only as it leaves the row.
+                .overlay(Theme.ground.opacity(mix([0, 0.3, 0.55, 0.55], p)).allowsHitTesting(false))
+                .opacity(mix([1, 1, 1, 0], p))
                 .zIndex(-abs(p))
                 .accessibilityLabel("\(item.kindLabel), \(item.title)")
-                .accessibilityHint(d == 0 ? "Opens the page" : "Brings this one to the front")
+                .accessibilityHint("Opens its detail")
             }
         }
         .frame(height: 460)
-        .animation(still ? nil : .spring(duration: 0.45), value: deck.index)
-        .animation(still ? nil : .spring(duration: 0.45), value: pull == 0)
-        .gesture(DragGesture(minimumDistance: 20)
-            .updating($pull) { g, pull, _ in pull = g.translation.width }
-            .onEnded { g in
-                // A flick carries on to where it would have stopped.
-                let n = Int((-g.predictedEndTranslation.width / 330).rounded())
-                // Two places only where a second card stands on that side: a
-                // short deck would wrap to the card from the other side.
-                let way = n < 0 ? -1 : 1
-                if n != 0, deck.order.count > 1 { deck.turn(abs(n) > 1 && deck.shows(2 * way) ? 2 * way : way) }
-            })
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())   // a drag may start between the cards
+        .animation(still ? nil : .spring(duration: 0.5), value: deck.index)
+        .animation(still ? nil : .spring(duration: 0.5), value: pull == 0)
+        // A short deck's card changes side as it comes round: it swings, not jumps.
+        .animation(still ? nil : .spring(duration: 0.5), value: n < 7 ? row.map(\.0) : [])
+        // Before the cards' own taps: a drag that starts on a card is a drag.
+        .highPriorityGesture(DragGesture(minimumDistance: 12)
+            .updating($hand) { g, hand, _ in hand = g.translation.width }
+            .onEnded { g in letGo(at: g.translation.width, heading: g.predictedEndTranslation.width) })
     }
 
+    /// The hand let go `x` points from where it took hold, moving so that it
+    /// would have stopped at `heading`. The row rests on the card nearest to
+    /// where it was left; a flick carries on, two places at most on a deck
+    /// long enough.
+    private func letGo(at x: CGFloat, heading: CGFloat) {
+        let n = deck.order.count
+        guard n > 1 else { return }
+        let at = -x / step, more = Double(max(1, min(2, (n - 1) / 2)))
+        deck.turn(Int(min(at + more, max(at - more, -heading / step)).rounded()))
+    }
+
+    #if DEBUG
+    /// MEMBOX_REHEARSE=drag|grid|pick|immersive: a scripted hand, for a
+    /// recording where no hand can reach (the simulator, from a script).
+    private func rehearse() async {
+        guard let what = ProcessInfo.processInfo.environment["MEMBOX_REHEARSE"] else { return }
+        try? await Task.sleep(for: .seconds(4))
+        switch what {
+        case "grid": deck.grid = true
+        case "pick": if let id = deck.at(1) { pick(id) }
+        case "immersive": await immerse(true)
+        default:
+            // Left 2.4 places, back to 0.6, then lets go.
+            for (from, to) in [(0.0, -2.4), (-2.4, -0.6)] {
+                for i in 1...60 {
+                    let t = Double(i) / 60, ease = t * t * (3 - 2 * t)
+                    demo = (from + (to - from) * ease) * step
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
+            let x = demo
+            demo = 0; letGo(at: x, heading: x)
+        }
+    }
+    #endif
+
+    private func immerse(_ on: Bool) async {
+        if on {
+            let r = await openImmersiveSpace(id: "arc")
+            deck.immersed = r == .opened
+            print("membox immersive: \(r)")
+        } else {
+            await dismissImmersiveSpace(); deck.immersed = false
+        }
+    }
+
+    /// What the deck shows and how. All of it is secondary: nothing here is
+    /// the next thing to do.
     private var sourceBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Menu {
                 Picker("Show", selection: $deck.source) {
                     Text("All").tag(LibraryView.Selection.all)
@@ -244,18 +403,25 @@ struct DeckView: View {
             } label: {
                 Label("\(store.sourceName(deck.source))  \(deck.order.count)", systemImage: "chevron.down")
             }
-            Toggle(isOn: $deck.shuffle) { Label("Shuffle", systemImage: "shuffle") }.toggleStyle(.button)
-            Toggle(isOn: Binding(get: { deck.immersed }, set: { on in
-                Task {
-                    if on { deck.immersed = await openImmersiveSpace(id: "arc") == .opened }
-                    else { await dismissImmersiveSpace(); deck.immersed = false }
-                }
-            })) { Label("Immersive", systemImage: "circle.dotted.circle") }.toggleStyle(.button)
+            .buttonStyle(Press())
+            // Carousel or grid: two halves of one switch.
+            HStack(spacing: 0) {
+                Button { deck.grid = false } label: { Label("Carousel", systemImage: "rectangle.stack") }.buttonStyle(Press(on: !deck.grid))
+                Button { deck.grid = true } label: { Label("Grid", systemImage: "square.grid.2x2") }.buttonStyle(Press(on: deck.grid))
+            }
+            .disabled(deck.immersed)   // the arc is neither
+            Button { deck.shuffle.toggle() } label: { Label("Shuffle", systemImage: "shuffle") }
+                .buttonStyle(Press(on: deck.shuffle))
+                .accessibilityAddTraits(deck.shuffle ? .isSelected : [])
+            Button { Task { await immerse(!deck.immersed) } } label: { Label("Immersive", systemImage: "circle.dotted.circle") }
+                .buttonStyle(Press(on: deck.immersed))
+                .accessibilityAddTraits(deck.immersed ? .isSelected : [])
             // The system paste control: the tap is the permission (§1.1).
             PasteButton(supportedContentTypes: [.image, .url, .plainText]) { providers in
                 store.capture(providers) { ids, what in captured = (ids, what) }
             }
-            MoreMenu()
+            .tint(Theme.panel2)
+            MoreMenu().buttonStyle(Press())
         }
         .padding(12).bar()
     }
@@ -267,11 +433,15 @@ struct ActionBar: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var deck: Deck
     var openLabel: String?
+    /// The deck window has its own pair at the ends of the row.
+    var turns = true
     var open: () -> Void = {}
 
     var body: some View {
         HStack(spacing: 10) {
-            Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }.disabled(deck.order.count < 2)
+            if turns {
+                Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }.disabled(deck.order.count < 2)
+            }
             // Out of the deck, into Archive: the store changes, the deck
             // reconciles, and the next card is in front.
             // Looking at Archive itself, the same button puts a card back; in
@@ -287,10 +457,13 @@ struct ActionBar: View {
                 }
             }
             if let openLabel {
-                Button(openLabel, action: open).buttonStyle(.borderedProminent).tint(Theme.accent)
+                Button(openLabel, action: open).buttonStyle(Press(primary: true))
             }
-            Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right").labelStyle(.titleAndIcon) }.disabled(deck.order.count < 2)
+            if turns {
+                Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right") }.disabled(deck.order.count < 2)
+            }
         }
+        .buttonStyle(Press())
         .disabled(deck.current == nil)
         .padding(12).bar()
     }
@@ -357,6 +530,8 @@ struct PageView: View {
     @State private var failed: String?
     @State private var retry = 0
     @State private var at: URL?
+    @State private var back = 0
+    @State private var canBack = false
 
     var body: some View {
         HStack(spacing: 0) {
@@ -364,14 +539,16 @@ struct PageView: View {
                 if let u = item.url, let url = URL(string: u) {
                     // What membox knows about it: the iPad's inspector, as is.
                     ItemDetailView(id: id, wholePage: false).frame(width: 340).id(id)
+                        // Nothing in the inspector is the next thing to do.
+                        .buttonStyle(Press())
                     Divider()
                     ZStack {
-                        WebPage(url: url, loading: $loading, failed: $failed, at: $at)
+                        WebPage(url: url, loading: $loading, failed: $failed, at: $at, back: back, canBack: $canBack)
                         if let failed {
                             VStack(spacing: 14) {
                                 Text("This page did not load.").font(.title2.bold())
                                 Text(failed).foregroundStyle(.secondary)
-                                Button("Try again") { self.failed = nil; retry += 1 }
+                                Button("Try again") { self.failed = nil; retry += 1 }.buttonStyle(Press(primary: true))
                             }
                             .padding(40).bar()
                         } else if loading {
@@ -382,7 +559,13 @@ struct PageView: View {
                         .toolbar {
                             ToolbarItem(placement: .bottomOrnament) {
                                 // The page they are on, which a followed link has moved.
-                                Button { openURL(at ?? url) } label: { Label("Open in Safari", systemImage: "safari") }
+                                HStack(spacing: 10) {
+                                    // Back in the page, apart from Previous in the deck:
+                                    // a followed link must have a way home.
+                                    Button { back += 1 } label: { Label("Back", systemImage: "arrow.uturn.backward") }.disabled(!canBack)
+                                    Button { openURL(at ?? url) } label: { Label("Open in Safari", systemImage: "safari") }
+                                }
+                                .buttonStyle(Press())
                             }
                         }
                 } else {
@@ -404,6 +587,9 @@ private struct WebPage: UIViewRepresentable {
     @Binding var loading: Bool
     @Binding var failed: String?
     @Binding var at: URL?
+    /// Back was pressed this many times; the page goes back once for each.
+    var back = 0
+    @Binding var canBack: Bool
     func makeUIView(context: Context) -> WKWebView {
         let w = WKWebView()
         w.allowsBackForwardNavigationGestures = true
@@ -412,7 +598,9 @@ private struct WebPage: UIViewRepresentable {
         w.load(URLRequest(url: url))
         return w
     }
-    func updateUIView(_ w: WKWebView, context: Context) {}
+    func updateUIView(_ w: WKWebView, context: Context) {
+        if context.coordinator.back != back { context.coordinator.back = back; w.goBack() }
+    }
     func makeCoordinator() -> Watch { Watch(self) }
 
     final class Watch: NSObject, WKNavigationDelegate, WKUIDelegate {
@@ -423,9 +611,10 @@ private struct WebPage: UIViewRepresentable {
             return nil
         }
         let page: WebPage
+        var back = 0
         init(_ page: WebPage) { self.page = page }
-        func webView(_ w: WKWebView, didStartProvisionalNavigation n: WKNavigation!) { page.loading = true; page.failed = nil; page.at = w.url }
-        func webView(_ w: WKWebView, didFinish n: WKNavigation!) { page.loading = false; page.at = w.url }
+        func webView(_ w: WKWebView, didStartProvisionalNavigation n: WKNavigation!) { page.loading = true; page.failed = nil; page.at = w.url; page.canBack = w.canGoBack }
+        func webView(_ w: WKWebView, didFinish n: WKNavigation!) { page.loading = false; page.at = w.url; page.canBack = w.canGoBack }
         func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { stop(e) }
         func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { stop(e) }
         private func stop(_ e: Error) {
@@ -448,6 +637,7 @@ struct ArcView: View {
     @EnvironmentObject var deck: Deck
     @Environment(\.openWindow) private var openWindow
     private let slots = Array(-3...3)
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.accessibilityReduceMotion) private var still
 
     /// Where the card `d` places from the front stands; the side ones a size down.
@@ -466,7 +656,7 @@ struct ArcView: View {
             let arc = Entity(); arc.name = "arc"
             content.add(arc)
             if let bar = attachments.entity(for: "bar") {
-                bar.position = [0, 0.95, -1.4]
+                bar.position = [0, 1.02, -1.4]   // just under the front card's foot
                 content.add(bar)
             }
         } update: { content, attachments in
@@ -484,7 +674,7 @@ struct ArcView: View {
         } attachments: {
             ForEach(row, id: \.1.id) { d, item in
                 Attachment(id: item.id) {
-                    Button { d == 0 ? openWindow(id: "page") : deck.turn(d) } label: { Card(item: item, big: d == 0) }
+                    Button { deck.show(item.id); openWindow(id: "page") } label: { Card(item: item, big: d == 0) }
                         .buttonStyle(.plain)
                         .frame(width: 420, height: 520)
                         .opacity(d == 0 ? 1 : 0.9 - Double(abs(d)) * 0.15)
@@ -493,8 +683,13 @@ struct ArcView: View {
                 }
             }
             Attachment(id: "bar") {
-                ActionBar(openLabel: "Open") { openWindow(id: "page") }
-                    .environmentObject(store).environmentObject(deck)
+                // Its own way out: the window with the switch may be closed.
+                HStack(spacing: 10) {
+                    ActionBar(openLabel: "Open") { openWindow(id: "page") }
+                    Button { Task { await dismissImmersiveSpace(); deck.immersed = false } } label: { Label("Exit", systemImage: "xmark") }
+                        .buttonStyle(Press()).padding(12).bar()
+                }
+                .environmentObject(store).environmentObject(deck)
             }
         }
         .onDisappear { deck.immersed = false }
