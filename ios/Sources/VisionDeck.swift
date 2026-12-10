@@ -86,6 +86,28 @@ final class Deck: ObservableObject {
         d == 0 ? !order.isEmpty : order.count >= (d > 0 ? 2 * d : -2 * d + 1)
     }
 
+    /// The places within `reach` of `c`, the place in front: a fraction while
+    /// a hand pulls the row. A deck shorter than that comes round: each card
+    /// stands once, on the side nearer the front. A card at `reach` itself
+    /// is a point, and grows from it.
+    func places(around c: Double, reach: Int) -> [Int] {
+        let n = Double(order.count)
+        guard n > 0 else { return [] }
+        return (Int(c.rounded(.down)) - reach ... Int(c.rounded(.up)) + reach).filter { d in
+            let r = Double(d) - c
+            return abs(r) <= Double(reach) && r > -n / 2 && r <= n / 2
+        }
+    }
+
+    /// The hand let go at place `at`, moving so that it would have stopped at
+    /// `heading`. The row rests on the card nearest to where it was left; a
+    /// flick carries on, two places at most on a deck long enough.
+    func rest(at: Double, heading: Double) {
+        guard order.count > 1 else { return }
+        let more = Double(max(1, min(2, (order.count - 1) / 2)))
+        turn(Int(min(at + more, max(at - more, heading)).rounded()))
+    }
+
     func show(_ id: String) { if let i = order.firstIndex(of: id) { index = i } }
 
     func turn(_ d: Int) {
@@ -186,6 +208,13 @@ struct Press: ButtonStyle {
     }
 }
 
+/// A value for the place `p` from the front. A place is a fraction while a
+/// hand pulls the row, so a card is between two places, not at one.
+private func mix(_ v: [Double], _ p: Double) -> Double {
+    let a = min(abs(p), Double(v.count - 1)), i = Int(a), j = min(i + 1, v.count - 1)
+    return v[i] + (v[j] - v[i]) * (a - Double(i))
+}
+
 // MARK: - The deck
 
 struct DeckView: View {
@@ -282,13 +311,6 @@ struct DeckView: View {
         [item.domain, "\(deck.index + 1) of \(deck.order.count)"].compactMap { $0 }.joined(separator: " · ")
     }
 
-    /// A value for the place `p` from the front. A place is a fraction while
-    /// a finger pulls the row, so a card is between two places, not at one.
-    private func mix(_ v: [Double], _ p: Double) -> Double {
-        let a = min(abs(p), Double(v.count - 1)), i = Int(a), j = min(i + 1, v.count - 1)
-        return v[i] + (v[j] - v[i]) * (a - Double(i))
-    }
-
     private let step = 330.0   // points of hand travel for one place
 
     /// Five cards: the front one flat, two each side turned away and dimmed.
@@ -299,13 +321,7 @@ struct DeckView: View {
         // Reduce Motion: the cards change places at once, with no travel.
         let n = deck.order.count, follow = !still && n > 1 ? pull : 0
         let c = -follow / step   // the place in front now, a fraction mid-drag
-        // The places within three of the front. A deck shorter than that
-        // comes round: each card stands once, on the side nearer the front.
-        let row = n == 0 ? [] : (Int(c.rounded(.down)) - 3 ... Int(c.rounded(.up)) + 3).filter { d in
-            let r = Double(d) - c
-            // The third place too: a card there is a point, and grows from it.
-            return abs(r) <= 3 && r > -Double(n) / 2 && r <= Double(n) / 2
-        }.compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
+        let row = deck.places(around: c, reach: 3).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
         return ZStack {
             ForEach(row, id: \.1.id) { d, item in
                 let p = Double(d) - c, way: Double = p < 0 ? -1 : 1
@@ -346,19 +362,12 @@ struct DeckView: View {
             .onEnded { g in letGo(at: g.translation.width, heading: g.predictedEndTranslation.width) })
     }
 
-    /// The hand let go `x` points from where it took hold, moving so that it
-    /// would have stopped at `heading`. The row rests on the card nearest to
-    /// where it was left; a flick carries on, two places at most on a deck
-    /// long enough.
     private func letGo(at x: CGFloat, heading: CGFloat) {
-        let n = deck.order.count
-        guard n > 1 else { return }
-        let at = -x / step, more = Double(max(1, min(2, (n - 1) / 2)))
-        deck.turn(Int(min(at + more, max(at - more, -heading / step)).rounded()))
+        deck.rest(at: -x / step, heading: -heading / step)
     }
 
     #if DEBUG
-    /// MEMBOX_REHEARSE=drag|grid|pick|immersive: a scripted hand, for a
+    /// MEMBOX_REHEARSE=drag|grid|pick|immersive|arc: a scripted hand, for a
     /// recording where no hand can reach (the simulator, from a script).
     private func rehearse() async {
         guard let what = ProcessInfo.processInfo.environment["MEMBOX_REHEARSE"] else { return }
@@ -366,7 +375,7 @@ struct DeckView: View {
         switch what {
         case "grid": deck.grid = true
         case "pick": if let id = deck.at(1) { pick(id) }
-        case "immersive": await immerse(true)
+        case "immersive", "arc": await immerse(true)
         default:
             // Left 2.4 places, back to 0.6, then lets go.
             for (from, to) in [(0.0, -2.4), (-2.4, -0.6)] {
@@ -641,34 +650,61 @@ private struct WebPage: UIViewRepresentable {
 
 /// The room dims and the deck stands around you: seven cards on an arc 1.5 m
 /// away at eye height, the front one straight ahead with the bar under it.
-/// ponytail: turned with the buttons or by tapping a card, not by dragging
-/// the arc; a drag-to-spin gesture when the buttons feel slow. A card moves
-/// straight to its next place, 24 degrees on: a chord, close enough to the arc.
+/// It is the window's row bent round: the same card, dimmed the same way,
+/// under the hand in the same way.
+///
+/// The cards are pictures here, not buttons. A card that moves under the
+/// hand would move the very space its own gesture is measured in, so the
+/// drag and the tap are read from the entities, in the room's space.
 struct ArcView: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var deck: Deck
     @Environment(\.openWindow) private var openWindow
-    private let slots = Array(-3...3)
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
     @Environment(\.accessibilityReduceMotion) private var still
+    /// Places the hand has turned the arc since it took hold.
+    @State private var hand = 0.0
+    /// The hand's angle round the viewer when it took hold; nil with no hand on.
+    @State private var from: Double?
 
-    /// Where the card `d` places from the front stands; the side ones a size down.
-    private func place(_ d: Int) -> Transform {
-        let a = Float(d) * 24 * .pi / 180
-        return Transform(scale: .init(repeating: d == 0 ? 1 : 0.81),
+    private let gap = 24.0      // degrees between two cards
+    private let radius = 1.5    // metres
+    /// Metres the hand travels for one place. The arc is 0.63 m from card to
+    /// card, further than an arm moves in comfort: tune it on the headset.
+    private let travel = 0.35
+
+    /// Where a card stands `p` places from the front: the front one a size
+    /// up, and a card four places out is a point.
+    private func place(_ p: Double) -> Transform {
+        let a = Float(p * gap * .pi / 180), r = Float(radius)
+        return Transform(scale: .init(repeating: Float(max(0.001, mix([1.3, 1, 1, 1, 0], p)))),
                          rotation: simd_quatf(angle: -a, axis: [0, 1, 0]),
-                         translation: [1.5 * sin(a), 1.35, -1.5 * cos(a)])
+                         translation: [r * sin(a), 1.35, -r * cos(a)])
     }
 
+    private func pick(_ id: String) {
+        deck.show(id)
+        openWindow(id: "page")
+    }
+
+    /// The angle of a point of the room round the viewer, in degrees to the right.
+    private func angle(_ p: SIMD3<Float>) -> Double { Double(atan2(p.x, -p.z)) * 180 / .pi }
+
     var body: some View {
-        // A card is its save, as in the window: on a turn it travels along
-        // the arc to its next place.
-        let row = slots.filter(deck.shows).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
+        // Reduce Motion: the cards change places at once, with no travel.
+        let c = still || deck.order.count < 2 ? 0 : hand
+        let row = deck.places(around: c, reach: 4).compactMap { d in store.item(deck.at(d)).map { (d, $0) } }
         return RealityView { content, attachments in
             let arc = Entity(); arc.name = "arc"
             content.add(arc)
+            // A drag may start between the cards: an unseen wall behind them.
+            let wall = Entity(); wall.name = "wall"
+            wall.position = [0, 1.35, -Float(radius) - 0.2]
+            wall.components.set(InputTargetComponent())
+            wall.components.set(CollisionComponent(shapes: [.generateBox(width: 8, height: 2.4, depth: 0.01)]))
+            content.add(wall)
             if let bar = attachments.entity(for: "bar") {
-                bar.position = [0, 1.02, -1.4]   // just under the front card's foot
+                bar.position = [0, 0.98, -1.4]   // just under the front card's foot
                 content.add(bar)
             }
         } update: { content, attachments in
@@ -677,34 +713,96 @@ struct ArcView: View {
             for old in arc.children where !ids.contains(old.name) { old.removeFromParent() }
             for (d, item) in row {
                 guard let e = attachments.entity(for: item.id) else { continue }
-                if e.parent == nil || still {
-                    e.name = item.id; e.transform = place(d); arc.addChild(e)
+                let to = place(Double(d) - c)
+                if e.parent == nil {
+                    e.name = item.id; e.transform = to
+                    e.components.set(InputTargetComponent())
+                    e.components.set(HoverEffectComponent())
+                    // The card's own size: 380 by 460 points, 1360 to the metre.
+                    e.components.set(CollisionComponent(shapes: [.generateBox(width: 0.28, height: 0.34, depth: 0.01)]))
+                    arc.addChild(e)
+                } else if from != nil || still {
+                    // Under the hand: where the hand is, with no easing after it.
+                    e.stopAllAnimations(); e.transform = to
                 } else {
-                    e.move(to: place(d), relativeTo: arc, duration: 0.45, timingFunction: .easeInOut)
+                    e.move(to: to, relativeTo: arc, duration: 0.45, timingFunction: .easeOut)
                 }
             }
         } attachments: {
             ForEach(row, id: \.1.id) { d, item in
                 Attachment(id: item.id) {
-                    Button { deck.show(item.id); openWindow(id: "page") } label: { Card(item: item, big: d == 0) }
-                        .buttonStyle(.plain)
-                        .frame(width: 420, height: 520)
-                        .opacity(d == 0 ? 1 : 0.9 - Double(abs(d)) * 0.15)
-                        .animation(still ? nil : .easeInOut(duration: 0.45), value: d)
+                    Card(item: item, big: true, front: d == 0)
+                        .frame(width: 380, height: 460)
+                        // Dimmed in its own colours, never see-through.
+                        .colorMultiply(Color(white: 1 - mix([0, 0.25, 0.4, 0.55, 0.55], Double(d) - c)))
+                        .allowsHitTesting(false)   // the entity takes the hand
+                        .accessibilityElement()
+                        .accessibilityLabel("\(item.kindLabel), \(item.title)")
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { pick(item.id) }
                         .environmentObject(store)
                 }
             }
             Attachment(id: "bar") {
-                // Its own way out: the window with the switch may be closed.
-                HStack(spacing: 10) {
-                    ActionBar(openLabel: "Open") { openWindow(id: "page") }
+                // The window's pair at the two ends, and its own way out: the
+                // window with the switch may be closed.
+                HStack(spacing: 14) {
+                    Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }
+                        .buttonStyle(Press(round: true)).disabled(deck.order.count < 2)
+                    ActionBar(openLabel: "Open", turns: false) { openWindow(id: "page") }
+                    Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right") }
+                        .buttonStyle(Press(round: true)).disabled(deck.order.count < 2)
                     Button { Task { await dismissImmersiveSpace(); deck.immersed = false } } label: { Label("Exit", systemImage: "xmark") }
                         .buttonStyle(Press()).padding(12).bar()
                 }
                 .environmentObject(store).environmentObject(deck)
             }
         }
+        .gesture(DragGesture(minimumDistance: 0.01).targetedToAnyEntity()
+            .onChanged { v in
+                let a = angle(v.convert(v.location3D, from: .local, to: .scene))
+                guard let from else { from = a; return }
+                hand = turned(from: from, to: a)
+            }
+            .onEnded { v in
+                let end = from.map { turned(from: $0, to: angle(v.convert(v.predictedEndLocation3D, from: .local, to: .scene))) } ?? hand
+                let at = hand
+                from = nil; hand = 0
+                deck.rest(at: at, heading: end)
+            })
+        .simultaneousGesture(SpatialTapGesture().targetedToAnyEntity().onEnded { v in
+            if v.entity.name != "wall" { pick(v.entity.name) }
+        })
         .onDisappear { deck.immersed = false }
+        #if DEBUG
+        .task { await rehearse() }
+        #endif
     }
+
+    /// Places the arc has turned for a hand that went from one angle to
+    /// another: the hand going right brings the cards right, so the place in
+    /// front goes down.
+    private func turned(from: Double, to: Double) -> Double {
+        -(to - from) * .pi / 180 * radius / travel
+    }
+
+    #if DEBUG
+    /// MEMBOX_REHEARSE=arc: a scripted hand on the arc, as in the window.
+    private func rehearse() async {
+        guard ProcessInfo.processInfo.environment["MEMBOX_REHEARSE"] == "arc" else { return }
+        try? await Task.sleep(for: .seconds(3))
+        from = 0
+        for (a, b) in [(0.0, 2.4), (2.4, 0.6)] {
+            for i in 1...60 {
+                let t = Double(i) / 60, ease = t * t * (3 - 2 * t)
+                hand = a + (b - a) * ease
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        let at = hand
+        from = nil; hand = 0
+        deck.rest(at: at, heading: at)
+    }
+    #endif
 }
 #endif
