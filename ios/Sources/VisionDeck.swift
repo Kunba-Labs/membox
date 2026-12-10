@@ -214,12 +214,12 @@ struct DeckView: View {
             } else if let item = store.item(deck.current) {
                 // The pair that turns the deck stands at its two ends.
                 HStack(spacing: 20) {
-                    Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }
+                    // Only the pair: a lone card still opens its detail.
+                    Button { deck.turn(-1) } label: { Label("Previous", systemImage: "chevron.left") }.disabled(deck.order.count < 2)
                     cards.frame(width: 1360)
-                    Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right") }
+                    Button { deck.turn(1) } label: { Label("Next", systemImage: "chevron.right") }.disabled(deck.order.count < 2)
                 }
                 .buttonStyle(Press(round: true))
-                .disabled(deck.order.count < 2)
                 VStack(spacing: 6) {
                     Text(caption(item)).font(.callout).foregroundStyle(.secondary)
                     if let s = item.summary, !s.isEmpty {
@@ -267,7 +267,7 @@ struct DeckView: View {
         Masonry(items: deck.order.compactMap { store.item($0) }, column: 300) { item in
             Button { pick(item.id) } label: {
                 Card(item: item).aspectRatio(4.0 / 5.0, contentMode: .fit)
-                    .overlay(Rectangle().strokeBorder(Theme.accent, lineWidth: item.id == deck.current ? 4 : 0))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).strokeBorder(Theme.accent, lineWidth: item.id == deck.current ? 4 : 0))
             }
             .buttonStyle(.plain)
             .accessibilityHint("Opens its detail")
@@ -320,7 +320,7 @@ struct DeckView: View {
                 .offset(z: mix([0, -30, -60, -60], p))
                 // Dimmed, not see-through: the room behind must not show in a
                 // title. A card fades only as it leaves the row.
-                .overlay(Theme.ground.opacity(mix([0, 0.3, 0.55, 0.55], p)).allowsHitTesting(false))
+                .overlay(RoundedRectangle(cornerRadius: Theme.radius, style: .continuous).fill(Theme.ground.opacity(mix([0, 0.3, 0.55, 0.55], p))).allowsHitTesting(false))
                 .opacity(mix([1, 1, 1, 0], p))
                 .zIndex(-abs(p))
                 .accessibilityLabel("\(item.kindLabel), \(item.title)")
@@ -538,7 +538,9 @@ struct PageView: View {
             if let id = deck.current, let item = store.item(id) {
                 if let u = item.url, let url = URL(string: u) {
                     // What membox knows about it: the iPad's inspector, as is.
-                    ItemDetailView(id: id, wholePage: false).frame(width: 340).id(id)
+                    ItemDetailView(id: id, wholePage: false).frame(width: 440).id(id)
+                        // Read from across a room, and blue is for Open alone.
+                        .dynamicTypeSize(.xxLarge).tint(Theme.text)
                         // Nothing in the inspector is the next thing to do.
                         .buttonStyle(Press())
                     Divider()

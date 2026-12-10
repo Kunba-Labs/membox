@@ -97,6 +97,20 @@ struct ItemDetailView: View {
                         }
 
                         section("Rating") {
+                            #if os(visionOS)
+                            // A star the eyes can pick: its own 60 point target.
+                            HStack(spacing: 0) {
+                                ForEach(1...5, id: \.self) { n in
+                                    Button { store.dispatch("setRating", ["id": id, "rating": n]) } label: {
+                                        Image(systemName: n <= item.rating ? "star.fill" : "star").font(.title2)
+                                            .foregroundStyle(n <= item.rating ? Theme.star : Theme.text3)
+                                            .frame(width: 60, height: 60).contentShape(.hoverEffect, Rectangle()).hoverEffect()
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("\(n) of 5")
+                                }
+                            }
+                            #else
                             HStack(spacing: 4) {
                                 ForEach(1...5, id: \.self) { n in
                                     Image(systemName: n <= item.rating ? "star.fill" : "star")
@@ -104,6 +118,7 @@ struct ItemDetailView: View {
                                         .onTapGesture { store.dispatch("setRating", ["id": id, "rating": n]) }
                                 }
                             }
+                            #endif
                         }
 
                         HStack {
@@ -140,6 +155,36 @@ struct FlowChips: View {
     var onKeep: ((String) -> Void)? = nil
     let onRemove: (String) -> Void
     var body: some View {
+        #if os(visionOS)
+        // Two 9 point marks side by side cannot be picked with the eyes: a
+        // chip is one target, and what to do with it is in its menu.
+        FlowLayout(spacing: 10) {
+            ForEach(values, id: \.self) { v in
+                let isAuto = auto.contains(v)
+                Menu {
+                    if isAuto, let onKeep { Button("Keep") { onKeep(v) } }
+                    Button("Remove", role: .destructive) { onRemove(v) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isAuto { Image(systemName: "bolt.fill").font(.caption) }
+                        Text(v)
+                    }
+                    .foregroundStyle(isAuto ? Theme.text2 : ink)
+                    .padding(.horizontal, 16).frame(minHeight: 52)
+                    .background(isAuto ? Color.clear : tint, in: RoundedRectangle(cornerRadius: Theme.chipRadius))
+                    .overlay(RoundedRectangle(cornerRadius: Theme.chipRadius).strokeBorder(Theme.rule, style: StrokeStyle(lineWidth: 1, dash: isAuto ? [3, 3] : [])))
+                    .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: Theme.chipRadius)).hoverEffect()
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(isAuto ? "Suggested. Keep or remove" : "Remove")
+            }
+        }
+        #else
+        chips
+        #endif
+    }
+
+    private var chips: some View {
         FlowLayout(spacing: 6) {
             ForEach(values, id: \.self) { v in
                 let isAuto = auto.contains(v)

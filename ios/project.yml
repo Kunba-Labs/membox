@@ -27,8 +27,6 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2,7"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         "ASSETCATALOG_COMPILER_APPICON_NAME[sdk=xr*]": AppIcon-vision
-        MEMBOX_MANY_SCENES: "NO"
-        "MEMBOX_MANY_SCENES[sdk=xr*]": "YES"
         # Automatic signing with -allowProvisioningUpdates registers the App
         # ID, the App Group and the iCloud container on the portal.
         CODE_SIGN_STYLE: Automatic
@@ -52,8 +50,9 @@ targets:
         UIApplicationSceneManifest:
           # One window on the phone and the iPad. Apple Vision Pro opens the
           # detail window and the immersive arc beside the deck, and neither
-          # opens while this says no.
-          UIApplicationSupportsMultipleScenes: $(MEMBOX_MANY_SCENES)
+          # opens while this says no: its build turns this to true after the
+          # plist is made (postBuildScripts), as a Boolean.
+          UIApplicationSupportsMultipleScenes: false
         # The phone is portrait; the iPad must offer all four or App Store
         # Connect rejects the build (90474, iPad multitasking). This file is the
         # source of truth — xcodegen rewrites Membox-Info.plist on every build,
@@ -74,6 +73,19 @@ targets:
             NSUbiquitousContainerIsDocumentScopePublic: true
             NSUbiquitousContainerName: membox
             NSUbiquitousContainerSupportedFolderLevels: Any
+    postBuildScripts:
+      # A plist key cannot differ by platform, and a build setting in it comes
+      # out as text. So the visionOS build writes the Boolean itself, before
+      # the app is signed.
+      - name: Many scenes on Apple Vision Pro
+        basedOnDependencyAnalysis: false
+        # Names the plist as an input, so this runs after it is written.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
+        script: |
+          case "$PLATFORM_NAME" in xr*)
+            /usr/libexec/PlistBuddy -c "Set :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes true" "$TARGET_BUILD_DIR/$INFOPLIST_PATH" ;;
+          esac
     entitlements:
       path: Membox.entitlements
       properties:
