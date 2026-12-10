@@ -271,7 +271,9 @@ struct DeckView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .ornament(attachmentAnchor: .scene(.top)) { sourceBar }
+        // Hidden in Immersive, as the bottom bar is: it hung in front of the
+        // arc's cards. The arc's own bar has Exit.
+        .ornament(visibility: deck.immersed ? .hidden : .automatic, attachmentAnchor: .scene(.top)) { sourceBar }
         .ornament(visibility: deck.immersed ? .hidden : .automatic, attachmentAnchor: .scene(.bottom)) {
             ActionBar(openLabel: "Open", turns: false) { openWindow(id: "page") }
         }
@@ -721,9 +723,15 @@ struct ArcView: View {
                     // The card's own size: 380 by 460 points, 1360 to the metre.
                     e.components.set(CollisionComponent(shapes: [.generateBox(width: 0.28, height: 0.34, depth: 0.01)]))
                     arc.addChild(e)
-                } else if from != nil || still {
+                } else if still {
+                    e.transform = to
+                } else if from != nil, distance(e.position, to.translation) < 0.7 {
                     // Under the hand: where the hand is, with no easing after it.
                     e.stopAllAnimations(); e.transform = to
+                } else if from != nil {
+                    // More than a place away in one step: a short deck's card
+                    // changing side. It swings round, as in the window.
+                    e.move(to: to, relativeTo: arc, duration: 0.3, timingFunction: .easeOut)
                 } else {
                     e.move(to: to, relativeTo: arc, duration: 0.45, timingFunction: .easeOut)
                 }
@@ -760,6 +768,8 @@ struct ArcView: View {
         }
         .gesture(DragGesture(minimumDistance: 0.01).targetedToAnyEntity()
             .onChanged { v in
+                // A card or the wall behind them: never the bar.
+                guard v.entity.name == "wall" || v.entity.parent?.name == "arc" else { return }
                 let a = angle(v.convert(v.location3D, from: .local, to: .scene))
                 guard let from else { from = a; return }
                 hand = turned(from: from, to: a)
@@ -771,7 +781,7 @@ struct ArcView: View {
                 deck.rest(at: at, heading: end)
             })
         .simultaneousGesture(SpatialTapGesture().targetedToAnyEntity().onEnded { v in
-            if v.entity.name != "wall" { pick(v.entity.name) }
+            if v.entity.parent?.name == "arc" { pick(v.entity.name) }   // a card, and nothing else
         })
         .onDisappear { deck.immersed = false }
         #if DEBUG
