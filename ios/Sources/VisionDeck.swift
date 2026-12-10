@@ -493,6 +493,8 @@ struct Card: View {
     var big = false
     /// The card in front: it plays its page and has the lighter rule.
     var front: Bool?
+    /// False where the title stands apart from the picture (the arc).
+    var titled = true
     @EnvironmentObject var store: Store
 
     private var picture: UIImage? {
@@ -520,16 +522,18 @@ struct Card: View {
                     PanShot(image: full).transition(.opacity.animation(.easeOut(duration: 0.25)))
                 }
             }
-            VStack(alignment: .leading, spacing: 6) {
-                Label3(item.kindLabel, color: Theme.text)
-                Text(item.title).font(big ? .title2.bold() : .headline).lineLimit(3).multilineTextAlignment(.leading)
+            if titled {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label3(item.kindLabel, color: Theme.text)
+                    Text(item.title).font(big ? .title2.bold() : .headline).lineLimit(3).multilineTextAlignment(.leading)
+                }
+                .foregroundStyle(Theme.text)
+                .padding(big ? 20 : 14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // Solid: the picture under a see-through plate read as a ghost
+                // of the page behind the title.
+                .background(Theme.ground)
             }
-            .foregroundStyle(Theme.text)
-            .padding(big ? 20 : 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            // Solid: the picture under a see-through plate read as a ghost
-            // of the page behind the title.
-            .background(Theme.ground)
         }
         // Shape is the look's: square and ruled under Bauhaus, soft and
         // borderless under Glass (Theme mirrors tokens.css).
@@ -670,6 +674,12 @@ struct ArcView: View {
     @State private var from: Double?
 
     private let gap = 24.0      // degrees between two cards
+    /// Metres from the floor to the middle of a card. Below a seated eye, so
+    /// the arc opens in the lower half of the view: tune it on the headset.
+    private let height: Float = 1.2
+    /// A picture as wide as a page is: 16 to 10, 0.47 m at 1360 points to the
+    /// metre, with its title under it.
+    private let picture = CGSize(width: 640, height: 400)
     private let radius = 1.5    // metres
     /// Metres the hand travels for one place. The arc is 0.63 m from card to
     /// card, further than an arm moves in comfort: tune it on the headset.
@@ -679,9 +689,9 @@ struct ArcView: View {
     /// up, and a card four places out is a point.
     private func place(_ p: Double) -> Transform {
         let a = Float(p * gap * .pi / 180), r = Float(radius)
-        return Transform(scale: .init(repeating: Float(max(0.001, mix([1.3, 1, 1, 1, 0], p)))),
+        return Transform(scale: .init(repeating: Float(max(0.001, mix([1.25, 1, 1, 1, 0], p)))),
                          rotation: simd_quatf(angle: -a, axis: [0, 1, 0]),
-                         translation: [r * sin(a), 1.35, -r * cos(a)])
+                         translation: [r * sin(a), height, -r * cos(a)])
     }
 
     private func pick(_ id: String) {
@@ -701,12 +711,12 @@ struct ArcView: View {
             content.add(arc)
             // A drag may start between the cards: an unseen wall behind them.
             let wall = Entity(); wall.name = "wall"
-            wall.position = [0, 1.35, -Float(radius) - 0.2]
+            wall.position = [0, height, -Float(radius) - 0.2]
             wall.components.set(InputTargetComponent())
             wall.components.set(CollisionComponent(shapes: [.generateBox(width: 8, height: 2.4, depth: 0.01)]))
             content.add(wall)
             if let bar = attachments.entity(for: "bar") {
-                bar.position = [0, 0.98, -1.4]   // just under the front card's foot
+                bar.position = [0, height - 0.33, -1.3]   // close under the front card's title, a step nearer
                 content.add(bar)
             }
         } update: { content, attachments in
@@ -720,8 +730,8 @@ struct ArcView: View {
                     e.name = item.id; e.transform = to
                     e.components.set(InputTargetComponent())
                     e.components.set(HoverEffectComponent())
-                    // The card's own size: 380 by 460 points, 1360 to the metre.
-                    e.components.set(CollisionComponent(shapes: [.generateBox(width: 0.28, height: 0.34, depth: 0.01)]))
+                    // The picture and its title, 1360 points to the metre.
+                    e.components.set(CollisionComponent(shapes: [.generateBox(width: 0.47, height: 0.4, depth: 0.01)]))
                     arc.addChild(e)
                 } else if still {
                     e.transform = to
@@ -739,8 +749,18 @@ struct ArcView: View {
         } attachments: {
             ForEach(row, id: \.1.id) { d, item in
                 Attachment(id: item.id) {
-                    Card(item: item, big: true, front: d == 0)
-                        .frame(width: 380, height: 460)
+                    // The picture has the whole card; its title floats under it.
+                    VStack(alignment: .leading, spacing: 14) {
+                        Card(item: item, big: true, front: d == 0, titled: false)
+                            .frame(width: picture.width, height: picture.height)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label3(item.kindLabel, color: Theme.text2)
+                            Text(item.title).font(.title.bold()).foregroundStyle(Theme.text)
+                                .lineLimit(2).multilineTextAlignment(.leading)
+                        }
+                        // Two lines' room always: every card is one height.
+                        .frame(width: picture.width, height: 110, alignment: .topLeading)
+                    }
                         // Dimmed in its own colours, never see-through.
                         .colorMultiply(Color(white: 1 - mix([0, 0.25, 0.4, 0.55, 0.55], Double(d) - c)))
                         .allowsHitTesting(false)   // the entity takes the hand
