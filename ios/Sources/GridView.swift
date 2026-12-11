@@ -116,16 +116,20 @@ struct Masonry<T: View>: View {
 /// the Mac does on hover; a background decode if large shots stutter.
 struct PanShot: View {
     let image: UIImage
+    /// Points a second, where a tile is large enough that 4s for any page
+    /// is a blur (Apple Vision Pro): a long page then takes longer, not faster.
+    var speed: Double?
     @State private var down = false
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
         GeometryReader { g in
             let h = g.size.width * image.size.height / max(1, image.size.width)
+            let far = max(0, h - g.size.height)
             Image(uiImage: image).resizable()
                 .frame(width: g.size.width, height: h)
-                .offset(y: down && !still ? -max(0, h - g.size.height) : 0)
-                .animation(.linear(duration: 4), value: down)
+                .offset(y: down && !still ? -far : 0)
+                .animation(.linear(duration: speed.map { max(4, far / $0) } ?? 4), value: down)
         }
         .clipped()
         .onAppear { down = true }

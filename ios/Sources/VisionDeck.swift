@@ -50,13 +50,15 @@ private struct Themed: ViewModifier {
             // The deck follows the library from whichever scene is open.
             // Whatever changes what the source holds: a new save, an archive,
             // a trash, a filing into or out of the folder being shown.
-            .onChange(of: store.deckIds(deck.source)) { _, ids in deck.reconcile(ids) }
+            .onChange(of: store.deckIds(deck.source, deck.query)) { _, ids in deck.reconcile(ids) }
             // A window opened after the library was already loaded sees no change.
-            .onAppear { deck.reconcile(store.deckIds(deck.source)) }
+            .onAppear { deck.reconcile(store.deckIds(deck.source, deck.query)) }
             // A new source starts at its first card, even when the card that
             // was in front is in it too.
-            .onChange(of: deck.source) { _, s in deck.reconcile(store.deckIds(s), reshuffle: true, restart: true) }
-            .onChange(of: deck.shuffle) { _, _ in deck.reconcile(store.deckIds(deck.source), reshuffle: true) }
+            .onChange(of: deck.source) { _, s in deck.reconcile(store.deckIds(s, deck.query), reshuffle: true, restart: true) }
+            // So do new words to find: the best match is in front.
+            .onChange(of: deck.query) { _, q in deck.reconcile(store.deckIds(deck.source, q), reshuffle: true, restart: true) }
+            .onChange(of: deck.shuffle) { _, _ in deck.reconcile(store.deckIds(deck.source, deck.query), reshuffle: true) }
     }
 }
 
@@ -65,6 +67,8 @@ private struct Themed: ViewModifier {
 final class Deck: ObservableObject {
     @Published var source: LibraryView.Selection = .all
     @Published var shuffle = false
+    /// Words to find, in the source that is shown; empty for all of it.
+    @Published var query = ""
     @Published private(set) var order: [String] = []
     @Published var index = 0
     @Published var immersed = false
@@ -134,7 +138,7 @@ final class Deck: ObservableObject {
 }
 
 private extension Store {
-    func deckIds(_ source: LibraryView.Selection) -> [String] { items(in: source, query: "").map(\.id) }
+    func deckIds(_ source: LibraryView.Selection, _ query: String) -> [String] { items(in: source, query: query).map(\.id) }
     func item(_ id: String?) -> Item? { id.flatMap { id in items.first { $0.id == id } } }
 
     func sourceName(_ s: LibraryView.Selection) -> String {
@@ -260,8 +264,10 @@ struct DeckView: View {
                 .bar()
             } else {
                 VStack(spacing: 14) {
-                    Text("\(store.sourceName(deck.source)) is empty.").font(.largeTitle.bold())
-                    if deck.source == .all {
+                    Text(deck.query.isEmpty ? "\(store.sourceName(deck.source)) is empty." : "Nothing matches “\(deck.query)”.").font(.largeTitle.bold())
+                    if !deck.query.isEmpty {
+                        Button("Clear the search") { deck.query = "" }.buttonStyle(Press(primary: true))
+                    } else if deck.source == .all {
                         Text("What you archived is under Archive, in the menu above.").foregroundStyle(.secondary)
                     } else {
                         Button("Show everything") { deck.source = .all }.buttonStyle(Press(primary: true))
@@ -376,6 +382,7 @@ struct DeckView: View {
         try? await Task.sleep(for: .seconds(4))
         switch what {
         case "grid": deck.grid = true
+        case "search": deck.query = "photo"
         case "pick": if let id = deck.at(1) { pick(id) }
         case "immersive", "arc": await immerse(true)
         default:
@@ -421,6 +428,21 @@ struct DeckView: View {
                 Label("\(store.sourceName(deck.source))  \(deck.order.count)", systemImage: "chevron.down")
             }
             .buttonStyle(Press())
+            // Search in what is shown. The deck narrows as the words change.
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(Theme.text2)
+                TextField("Search", text: $deck.query)
+                    .textFieldStyle(.plain).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .submitLabel(.search)
+                if !deck.query.isEmpty {
+                    Button { deck.query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.text2) }
+                        .buttonStyle(.plain).frame(width: 44, height: 60).contentShape(.hoverEffect, Rectangle()).hoverEffect()
+                        .accessibilityLabel("Clear the search")
+                }
+            }
+            .padding(.leading, 16).padding(.trailing, deck.query.isEmpty ? 16 : 4)
+            .frame(width: 280, height: 60)
+            .background(Theme.panel2).overlay(Rectangle().stroke(Theme.text3, lineWidth: 1))
             // Carousel or grid: two halves of one switch.
             HStack(spacing: 0) {
                 Button { deck.grid = false } label: { Label("Carousel", systemImage: "rectangle.stack") }.buttonStyle(Press(on: !deck.grid))
@@ -519,7 +541,8 @@ struct Card: View {
                 // The card in front plays its page, top to foot, as a tile does
                 // under the pointer on the Mac.
                 if front ?? big, let full = item.pageShot.flatMap({ store.blobURL($0) }).flatMap({ UIImage(contentsOfFile: $0.path) }) {
-                    PanShot(image: full).transition(.opacity.animation(.easeOut(duration: 0.25)))
+                    // At a pace the page can be read in passing: 40 points a second.
+                    PanShot(image: full, speed: 40).transition(.opacity.animation(.easeOut(duration: 0.25)))
                 }
             }
             if titled {
